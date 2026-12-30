@@ -1,6 +1,6 @@
 {
   "name": "landinem",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Landinem en Claude Code / Landinem in Claude Code",
   "author": {
     "name": "Landinem"
@@ -23,13 +23,13 @@
     "mirror_tools": {
       "type": "boolean",
       "title": "Reflejar herramientas / Mirror tools",
-      "description": "Reflejar en Landinem el nombre de las herramientas que usa Claude Code / Show in Landinem the names of the tools Claude Code uses",
-      "default": false
+      "description": "En remoto, enseñar en Landinem también lo que reciben y devuelven las herramientas (recortado y con los secretos evidentes tapados). Desactivado, solo sale su nombre / In remote mode, also show in Landinem what the tools receive and return (shortened, with obvious secrets hidden). When off, only their names show up",
+      "default": true
     },
     "remote_default": {
       "type": "boolean",
       "title": "Arrancar en remoto / Start in remote mode",
-      "description": "Las sesiones nuevas empiezan en modo remoto: salen en Landinem tus prompts y todo el texto que Claude Code escribe en cada turno, nunca la entrada ni la salida de las tools, y se les puede escribir desde la web / New sessions start in remote mode: your prompts and all the text Claude Code writes in each turn show up in Landinem, never the input or output of the tools, and you can write to them from the web",
+      "description": "Las sesiones nuevas empiezan en modo remoto: sale en Landinem la conversación entera, también la de antes de pasar a remoto, con lo que hace Claude Code en vivo, y se les puede escribir desde la web / New sessions start in remote mode: the whole conversation shows up in Landinem, including what came before going remote, with what Claude Code is doing live, and you can write to them from the web",
       "default": false
     }
   }

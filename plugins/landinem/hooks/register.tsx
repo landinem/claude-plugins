@@ -3,6 +3,9 @@
  * refresca el estado y, en remoto, la declaración del monitor como última sección del prompt de sistema. No lee
  * ficheros ni habla con la red: cada cambio o lectura lanza `landinem-companion remote on|off|status --session <id>`,
  * que encuentra la sesión por el puntero que deja el hook SessionStart.
+ *
+ * Con el monitor conectado (`liveSocket` en el estado) habla además con él por su socket local: le manda lo que hace el
+ * turno principal (pensando, tool, texto según sale) y recoge el nombre que la persona le puso a la sesión en la web.
  */
 
 import { atom, read, update } from "claude-code";
@@ -26,14 +29,11 @@ const TEXTS = {
     signIn: "Landinem: falta conectar la cuenta. Abre /mcp, elige landinem y pulsa Authenticate.",
     revoked: "Landinem: este dispositivo está revocado. Abre /mcp, elige plugin:landinem:landinem y pulsa Authenticate para conectarlo de nuevo.",
     failed: "Landinem: no se pudo cambiar el modo. Inténtalo de nuevo en unos segundos.",
-    local: "Landinem: sesión en local. Las tools siguen disponibles y no sale en Chats.",
-    waiting: (n: number) => (n === 1 ? "1 mensaje espera para llegar al chat y se envía solo" : `${n} mensajes esperan para llegar al chat y se envían solos`),
-    unreachable: (waiting: string) => `Landinem: sesión en remoto, pero Landinem no contesta: ${waiting} cuando vuelva.`,
-    remote: "Landinem: sesión en remoto. Sale en Chats y recibe mensajes de la web.",
+    local: "Landinem: sesión en local. Las tools siguen disponibles y no sale en Agentes.",
+    remote: "Landinem: sesión en remoto. Sale en Agentes con toda su conversación y recibe mensajes de la web.",
     bandRevoked: "dispositivo revocado: abre /mcp y pulsa Authenticate",
     bandSignIn: "sin conectar: abre /mcp y pulsa Authenticate",
     bandLocal: " local",
-    bandOffline: (n: number) => ` remoto, sin conexión (${n} sin enviar)`,
     bandRemote: " remoto",
     bandConnecting: " remoto, conectando",
     toLocal: "Pasar a local",
@@ -47,14 +47,11 @@ const TEXTS = {
     signIn: "Landinem: your account is not connected yet. Open /mcp, choose landinem and press Authenticate.",
     revoked: "Landinem: this device has been revoked. Open /mcp, choose plugin:landinem:landinem and press Authenticate to connect it again.",
     failed: "Landinem: the mode could not be changed. Try again in a few seconds.",
-    local: "Landinem: local session. The tools are still available and it does not show up in Chats.",
-    waiting: (n: number) => (n === 1 ? "1 message is waiting to reach the chat and will be sent on its own" : `${n} messages are waiting to reach the chat and will be sent on their own`),
-    unreachable: (waiting: string) => `Landinem: remote session, but Landinem is not responding: ${waiting} when it is back.`,
-    remote: "Landinem: remote session. It shows up in Chats and receives messages from the web.",
+    local: "Landinem: local session. The tools are still available and it does not show up in Agents.",
+    remote: "Landinem: remote session. It shows up in Agents with its whole conversation and receives messages from the web.",
     bandRevoked: "device revoked: open /mcp and press Authenticate",
     bandSignIn: "not connected: open /mcp and press Authenticate",
     bandLocal: " local",
-    bandOffline: (n: number) => ` remote, offline (${n} not sent)`,
     bandRemote: " remote",
     bandConnecting: " remote, connecting",
     toLocal: "Switch to local",
@@ -88,13 +85,89 @@ function textOf(s: LandinemStatus, switched: boolean): string {
   if (s.reason === "revoked") return t.revoked;
   if (s.reason) return t.failed;
   if (s.mode === "local") return t.local;
-  if (s.pending) return t.unreachable(t.waiting(s.pending));
   const line = t.remote;
   return switched && typeof s.declaration === "string" ? `${line}\n\n${s.declaration}` : line;
 }
 
-// Se pierde al recargar el módulo (y con él el reloj): lo vuelve a armar el primer hook que llegue.
+type Live = { phase: "thinking" | "text" | "tool" | "idle"; tool: string | null; thinking: string; text: string };
+
+const IDLE: Live = { phase: "idle", tool: null, thinking: "", text: "" };
+const LIVE_EVERY_MS = 300;
+/** Los topes de la API: del texto en vivo va el final. */
+const LIVE_MAX = { thinking: 8_000, text: 16_000 } as const;
+/** La web retira lo que lleve 2 minutos sin noticias: una tool larga se repite antes. */
+const LIVE_REPEAT_MS = 60_000;
+const SOCKET_EVERY_MS = 3_000;
+/** Cuántas veces seguidas se busca el socket antes de dejarlo para el refresco de 30 s. */
+const CONNECTING_TICKS = 5;
+
+// Se pierden al recargar el módulo (y con ellos los relojes): los vuelve a armar el primer hook que llegue.
 let timer: { cancel: () => void } | undefined;
+let socketTimer: { cancel: () => void } | undefined;
+/** El turno principal (sin `agentId`): lo acumulado, el último bloque de cada clase y el último envío. */
+let turn: { id: string; live: Live; blocks: { thinking: string; text: string }; sentAt: number; sentPhase: Live["phase"] | null } | undefined;
+/** Un solo envío en vuelo y, encima, solo el último: en conexiones paralelas uno corto adelantaría a otro largo anterior. */
+let liveInFlight = false;
+let livePending: { socket: string; live: Live } | undefined;
+/** El último nombre de la web que se intentó poner, para no repetirlo si Claude Code no lo acepta. */
+let renamed: string | undefined;
+let connecting = 0;
+
+const tail = (s: string, max: number) => {
+  const cut = s.slice(-max);
+  return s.length > max && /^[\udc00-\udfff]/.test(cut) ? cut.slice(1) : cut;
+};
+
+function sendLive($: EngineInterface, socket: string, live: Live): void {
+  livePending = { socket, live };
+  if (liveInFlight) return;
+  liveInFlight = true;
+  void (async () => {
+    while (livePending) {
+      const next = livePending;
+      livePending = undefined;
+      try {
+        await $.http.fetch("http://landinem/live", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ claudeSessionId: await $.session.id(), live: next.live }),
+          socketPath: next.socket,
+        });
+      } catch {
+        // Un fallo no toca el turno: el siguiente estado lo sustituye.
+      }
+    }
+    liveInFlight = false;
+  })();
+}
+
+/** Cada 3 s con el monitor conectado: el nombre que la sesión recibió en la web, y lo último en vivo si lleva un minuto igual. */
+async function tick($: EngineInterface): Promise<void> {
+  const s = await read($, status);
+  const socket = s?.liveSocket;
+  if (!socket) {
+    // Recién pasada a remoto, el monitor tarda unos segundos en conectar: sin esperar al refresco de 30 s.
+    if (s?.mode === "remote" && !s.reason && ++connecting <= CONNECTING_TICKS) await companion($, "status", true);
+    return;
+  }
+  connecting = 0;
+  const now = await $.clock.now();
+  if (turn && turn.sentPhase !== null && now - turn.sentAt >= LIVE_REPEAT_MS) {
+    turn.sentAt = now;
+    sendLive($, socket, { ...turn.live });
+  }
+  const res = await $.http.fetch("http://landinem/rename", { socketPath: socket });
+  const pending = res.ok ? (JSON.parse(res.text) as { claudeSessionId?: unknown; title?: unknown } | null) : null;
+  if (typeof pending?.title !== "string") {
+    renamed = undefined;
+    return;
+  }
+  const key = `${String(pending.claudeSessionId)} ${pending.title}`;
+  if (key === renamed || pending.claudeSessionId !== (await $.session.id())) return;
+  renamed = key;
+  // Claude Code lo deja en cola hasta que la sesión esté libre.
+  await $.command.run({ command: "rename", args: pending.title });
+}
 
 /**
  * Lo que queda guardado tras una respuesta (`got`, `null` si el acompañante falló):
@@ -124,9 +197,10 @@ async function companion($: EngineInterface, action: Action, refresh = false): P
 /** La acción que alterna según el último estado. */
 const toggle = async ($: EngineInterface): Promise<Action> => ((await read($, status))?.mode === "remote" ? "off" : "on");
 
-/** El refresco cada 30 s, uno por instancia del módulo. */
+/** El refresco cada 30 s y el del socket, uno de cada por instancia del módulo. */
 function arm($: EngineInterface): void {
   timer ??= $.clock.every(30_000, () => void companion($, "status", true));
+  socketTimer ??= $.clock.every(SOCKET_EVERY_MS, () => void tick($).catch(() => {}));
 }
 
 /** Comando, reloj y primer estado; solo en la terminal, donde hay `$.process`. Repetirlo no duplica nada. */
@@ -169,6 +243,61 @@ export const register: Register = (on) => {
     return { text: textOf(await companion($, action), action === "on") };
   });
 
+  on("turn.start", async ($, e, next) => {
+    if (!e.agentId) turn = { id: e.turnId, live: { ...IDLE }, blocks: { thinking: "", text: "" }, sentAt: -Infinity, sentPhase: null };
+    return next(e);
+  }).catch(($, e, next) => next(e));
+
+  // Lo que hace el turno principal, al empezar cada paso, al cambiar de fase y como mucho cada 300 ms; sin esperar al envío.
+  on("turn.step", async function* ($, e, next) {
+    const own = turn;
+    const socket = own && own.id === e.turnId && !e.agentId ? (await read($, status))?.liveSocket : undefined;
+    if (!own || !socket) return yield* next(e);
+    const send = (now: number) => {
+      // Un turno ya cerrado (con su `idle` enviado, también al interrumpir) no manda nada más.
+      if (turn !== own) return;
+      own.sentAt = now;
+      own.sentPhase = own.live.phase;
+      sendLive($, socket, { ...own.live });
+    };
+    // Cada paso empieza de cero: lo que escribió el anterior ya está en la transcripción.
+    own.live = { ...IDLE, phase: "thinking" };
+    own.blocks = { thinking: "", text: "" };
+    send(await $.clock.now());
+    const stream = next(e);
+    for await (const chunk of stream) {
+      if (chunk.kind === "text" || chunk.kind === "thinking" || chunk.kind === "tool") {
+        if (chunk.kind === "tool") {
+          own.live.phase = "tool";
+          own.live.tool = chunk.name.slice(0, 200);
+        } else {
+          const block = String(chunk.index);
+          const prev = own.live[chunk.kind];
+          own.live[chunk.kind] = tail(`${prev}${prev && block !== own.blocks[chunk.kind] ? "\n\n" : ""}${chunk.text}`, LIVE_MAX[chunk.kind]);
+          own.blocks[chunk.kind] = block;
+          own.live.phase = chunk.kind;
+          own.live.tool = null;
+        }
+        const now = await $.clock.now();
+        if (own.live.phase !== own.sentPhase || now - own.sentAt >= LIVE_EVERY_MS) send(now);
+      }
+      yield chunk;
+    }
+    const result = await stream.result;
+    send(await $.clock.now());
+    return result;
+  });
+
+  // Acabe como acabe (también interrumpido), la web deja de enseñar el turno en vivo.
+  on("turn.complete", async ($, e, next) => {
+    if (!e.agentId) {
+      turn = undefined;
+      const socket = (await read($, status))?.liveSocket;
+      if (socket) sendLive($, socket, IDLE);
+    }
+    return next(e);
+  }).catch(($, e, next) => next(e));
+
   // En remoto, por cualquier camino (comando, botón, «Arrancar en remoto»), la declaración va al final del prompt de
   // sistema. Solo lee el estado guardado: nada de procesos al componer.
   on("prompt.compose", async ($, e, next) => {
@@ -197,9 +326,8 @@ export const register: Register = (on) => {
         </Box>
       );
     const remote = s.mode === "remote";
-    // Con espejos sin enviar, Landinem no contesta aunque el stream del monitor siga abierto.
-    const live = remote && s.connected && !s.pending;
-    const label = !remote ? t.bandLocal : s.pending ? t.bandOffline(s.pending) : s.connected ? t.bandRemote : t.bandConnecting;
+    const live = remote && s.connected;
+    const label = !remote ? t.bandLocal : s.connected ? t.bandRemote : t.bandConnecting;
     return (
       <Box>
         <Text>

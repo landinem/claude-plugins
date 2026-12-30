@@ -2,7 +2,7 @@ import type { On } from "claude-code";
 import { expect, mock, test } from "claude-code/testing";
 import type { Engine } from "claude-code/testing";
 
-type Reply = { mode: "local" | "remote"; connected: boolean; title: string | null; reason?: string; declaration?: string; pending?: number; locale?: "es" | "en" };
+type Reply = { mode: "local" | "remote"; connected: boolean; title: string | null; reason?: string; declaration?: string; liveSocket?: string; locale?: "es" | "en" };
 
 const SESSION = "0b6f2d3e-sesion";
 const BAND = {
@@ -75,9 +75,9 @@ test("con la cuenta en inglés, la banda, el botón, el comando y sus respuestas
   const ui = await $.ui.mount({ ...BAND, surface: "terminal" });
   expect(await ui.find({ type: "Button", text: "Go remote" })).toBeDefined();
   await ui.unmount();
-  expect(await landinem($, "status")).toBe("Landinem: local session. The tools are still available and it does not show up in Chats.");
+  expect(await landinem($, "status")).toBe("Landinem: local session. The tools are still available and it does not show up in Agents.");
   expect(await landinem($, "x")).toBe("Usage: /landinem [on|off|status]");
-  expect(await landinem($, "on")).toBe("Landinem: remote session. It shows up in Chats and receives messages from the web.\n\nDECLARACION");
+  expect(await landinem($, "on")).toBe("Landinem: remote session. It shows up in Agents with its whole conversation and receives messages from the web.\n\nDECLARACION");
   const remote = await $.ui.mount({ ...BAND, surface: "terminal" });
   expect(await remote.find({ type: "Text", text: /● remote/ })).toBeDefined();
   expect(await remote.find({ type: "Button", text: "Switch to local" })).toBeDefined();
@@ -87,7 +87,7 @@ test("con la cuenta en inglés, la banda, el botón, el comando y sus respuestas
 test("con la cuenta en español, /landinem status también pide el estado", async ($, on) => {
   const { calls } = engine(on, (action) => ({ ...companion()(action), locale: "es" }));
   await start($);
-  expect(await landinem($, "status")).toBe("Landinem: sesión en local. Las tools siguen disponibles y no sale en Chats.");
+  expect(await landinem($, "status")).toBe("Landinem: sesión en local. Las tools siguen disponibles y no sale en Agentes.");
   expect(calls.map((argv) => argv[3])).toEqual(["status", "status"]);
 });
 
@@ -115,9 +115,9 @@ test("el botón pasa a remoto y la banda enseña el título", async ($, on) => {
 test("/landinem alterna, estado pide status y otro argumento responde el uso", async ($, on) => {
   const { calls } = engine(on, companion());
   await start($);
-  expect(await landinem($, "")).toBe("Landinem: sesión en remoto. Sale en Chats y recibe mensajes de la web.\n\nDECLARACION");
-  expect(await landinem($, "")).toBe("Landinem: sesión en local. Las tools siguen disponibles y no sale en Chats.");
-  expect(await landinem($, "estado")).toBe("Landinem: sesión en local. Las tools siguen disponibles y no sale en Chats.");
+  expect(await landinem($, "")).toBe("Landinem: sesión en remoto. Sale en Agentes con toda su conversación y recibe mensajes de la web.\n\nDECLARACION");
+  expect(await landinem($, "")).toBe("Landinem: sesión en local. Las tools siguen disponibles y no sale en Agentes.");
+  expect(await landinem($, "estado")).toBe("Landinem: sesión en local. Las tools siguen disponibles y no sale en Agentes.");
   expect(calls.map((argv) => argv[3])).toEqual(["status", "on", "off", "status"]);
   expect(await landinem($, "x")).toBe("Uso: /landinem [on|off|estado]");
   expect(calls).toHaveLength(4);
@@ -126,8 +126,8 @@ test("/landinem alterna, estado pide status y otro argumento responde el uso", a
 test("al pasar a remoto con /landinem la respuesta lleva la declaración del monitor, sin título ni nada más", async ($, on) => {
   engine(on, companion());
   await start($);
-  expect(await landinem($, "on")).toBe("Landinem: sesión en remoto. Sale en Chats y recibe mensajes de la web.\n\nDECLARACION");
-  expect(await landinem($, "estado")).toBe("Landinem: sesión en remoto. Sale en Chats y recibe mensajes de la web.");
+  expect(await landinem($, "on")).toBe("Landinem: sesión en remoto. Sale en Agentes con toda su conversación y recibe mensajes de la web.\n\nDECLARACION");
+  expect(await landinem($, "estado")).toBe("Landinem: sesión en remoto. Sale en Agentes con toda su conversación y recibe mensajes de la web.");
 });
 
 test("en remoto el prompt de sistema lleva la declaración una vez, al final y por sesión; en local no", async ($, on) => {
@@ -177,7 +177,7 @@ test("sin la cuenta conectada la banda y el comando mandan a /mcp, sin botón, y
   await clock.advance(30_000);
   expect(await ui.find({ type: "Text", text: /sin conectar: abre \/mcp y pulsa Authenticate/ })).toBeDefined();
   // Una acción explícita sí lo borra.
-  expect(await landinem($, "estado")).toBe("Landinem: sesión en local. Las tools siguen disponibles y no sale en Chats.");
+  expect(await landinem($, "estado")).toBe("Landinem: sesión en local. Las tools siguen disponibles y no sale en Agentes.");
   expect(await ui.find({ type: "Text", text: /○ local/ })).toBeDefined();
   await ui.unmount();
 });
@@ -252,27 +252,6 @@ test("H40: con el dispositivo revocado la banda y el comando lo dicen y mandan a
   await ui.unmount();
 });
 
-test("H37: con espejos sin enviar la banda dice que no hay conexión aunque el monitor siga conectado", async ($, on) => {
-  engine(on, () => ({ mode: "remote", connected: true, title: "prueba-name", pending: 2 }));
-  await start($);
-  expect(await landinem($, "estado")).toBe(
-    "Landinem: sesión en remoto, pero Landinem no contesta: 2 mensajes esperan para llegar al chat y se envían solos cuando vuelva.",
-  );
-  const ui = await $.ui.mount({ ...BAND, surface: "terminal" });
-  expect((await ui.find({ type: "Text", text: /◐/ }))?.text).toMatch(/^Landinem ◐ remoto, sin conexión \(2 sin enviar\)\s*$/);
-  expect(await ui.find({ type: "Text", text: /●/ })).toBeUndefined();
-  expect(await ui.find({ type: "Button", text: "Pasar a local" })).toBeDefined();
-  await ui.unmount();
-});
-
-test("H37: con un solo espejo sin enviar el comando habla en singular", async ($, on) => {
-  engine(on, () => ({ mode: "remote", connected: true, title: "prueba-name", pending: 1 }));
-  await start($);
-  expect(await landinem($, "estado")).toBe(
-    "Landinem: sesión en remoto, pero Landinem no contesta: 1 mensaje espera para llegar al chat y se envía solo cuando vuelva.",
-  );
-});
-
 test("en remoto sin monitor conectado la banda dice conectando", async ($, on) => {
   engine(on, () => ({ mode: "remote", connected: false, title: "prueba-name" }));
   await start($);
@@ -299,7 +278,7 @@ for (const failure of ["deny", "garbage"] as const) {
     const ok = companion();
     engine(on, (action) => (broken ? failure : ok(action)));
     await start($);
-    expect(await landinem($, "on")).toBe("Landinem: sesión en remoto. Sale en Chats y recibe mensajes de la web.\n\nDECLARACION");
+    expect(await landinem($, "on")).toBe("Landinem: sesión en remoto. Sale en Agentes con toda su conversación y recibe mensajes de la web.\n\nDECLARACION");
     broken = true;
     expect(await landinem($, "estado")).toBe("Landinem: no se pudo cambiar el modo. Inténtalo de nuevo en unos segundos.");
     const ui = await $.ui.mount({ ...BAND, surface: "terminal" });
@@ -308,3 +287,67 @@ for (const failure of ["deny", "garbage"] as const) {
     await ui.unmount();
   });
 }
+
+const SOCKET = "/datos/run/x.sock";
+
+/** Una sesión en remoto con el monitor conectado, cuyo turno emite `chunks`; `sent` son los estados en vivo que recibe el socket. */
+async function liveSession($: Engine, on: On, chunks: unknown[], rename: () => unknown = () => null) {
+  const sent: Array<{ claudeSessionId: string; live: { phase: string; tool: string | null; thinking: string; text: string } }> = [];
+  const renamed: string[] = [];
+  const e = engine(on, () => ({ mode: "remote", connected: true, title: "t", liveSocket: SOCKET }));
+  on("http.fetch", (_, r) => {
+    expect(r.init?.socketPath).toBe(SOCKET);
+    if (r.url.endsWith("/rename")) return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(rename()) } };
+    sent.push(JSON.parse(String(r.init?.body ?? "")));
+    return { value: { status: 204, ok: true, headers: {}, text: "" } };
+  });
+  on("command.run", { command: "rename" }, (_, c) => {
+    renamed.push(c.args);
+    return { text: "" };
+  });
+  on("turn.start", (_, t) => ({ turnId: t.turnId }) as never);
+  on("turn.complete", (_, t) => ({ text: t.answer }));
+  on("turn.step", async function* (_, t) {
+    for (const c of chunks) yield c as never;
+    return { turnId: t.turnId, index: t.index, answer: "", toolUses: [], stopReason: "end_turn", usage: null } as never;
+  });
+  await start($);
+  return { ...e, sent, renamed };
+}
+
+test("en remoto, el turno principal sale en vivo por el socket: pensando, texto, tool y al final nada", async ($, on) => {
+  const t = await liveSession($, on, [
+    { kind: "thinking", index: 0, text: "a ver" },
+    { kind: "text", index: 1, text: "Miro " },
+    { kind: "text", index: 1, text: "los tests" },
+    { kind: "tool", index: 2, id: "x", name: "Bash" },
+  ]);
+  await $.turn.start({ turnId: "t1", text: "hola" });
+  for await (const _ of $.turn.step({ turnId: "t1", index: 0, model: "m", messageCount: 1 } as never));
+  await $.turn.complete({ turnId: "t1", answer: "" } as never);
+  await t.clock.settle();
+  expect(t.sent.every((s) => s.claudeSessionId === SESSION)).toBe(true);
+  expect(t.sent.map((s) => s.live.phase)).toContain("tool");
+  const tool = t.sent.find((s) => s.live.phase === "tool")!;
+  expect(tool.live).toEqual({ phase: "tool", tool: "Bash", thinking: "a ver", text: "Miro los tests" });
+  expect(t.sent.at(-1)!.live).toEqual({ phase: "idle", tool: null, thinking: "", text: "" });
+});
+
+test("el turno de un subagente no sale en vivo", async ($, on) => {
+  const t = await liveSession($, on, [{ kind: "text", index: 0, text: "x" }]);
+  await $.turn.start({ turnId: "s1", text: "hola", agentId: "a1" });
+  for await (const _ of $.turn.step({ turnId: "s1", index: 0, model: "m", messageCount: 1, agentId: "a1" } as never));
+  await $.turn.complete({ turnId: "s1", agentId: "a1", answer: "" } as never);
+  expect(t.sent).toEqual([]);
+});
+
+test("el nombre puesto en la web se aplica una vez con /rename, y solo a su sesión", async ($, on) => {
+  let pending: unknown = { claudeSessionId: "otra", title: "Ajena" };
+  const t = await liveSession($, on, [], () => pending);
+  await t.clock.advance(3_000);
+  expect(t.renamed).toEqual([]);
+  pending = { claudeSessionId: SESSION, title: "Informe de ventas" };
+  await t.clock.advance(3_000);
+  await t.clock.advance(3_000);
+  expect(t.renamed).toEqual(["Informe de ventas"]);
+});

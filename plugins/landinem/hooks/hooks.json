@@ -1,5 +1,7 @@
 {
-  "modules": ["./register.tsx"],
+  "modules": [
+    "./register.tsx"
+  ],
   "hooks": {
     "SessionStart": [
       {
@@ -24,24 +26,12 @@
         ]
       }
     ],
-    "Stop": [
+    "Notification": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/landinem-companion.mjs\" hook stop",
-            "timeout": 5,
-            "async": true
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/landinem-companion.mjs\" hook post-tool-use",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/landinem-companion.mjs\" hook notification",
             "timeout": 5,
             "async": true
           }
