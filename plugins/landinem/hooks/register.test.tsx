@@ -292,7 +292,7 @@ const SOCKET = "/datos/run/x.sock";
 
 /** Una sesión en remoto con el monitor conectado, cuyo turno emite `chunks`; `sent` son los estados en vivo que recibe el socket. */
 async function liveSession($: Engine, on: On, chunks: unknown[], rename: () => unknown = () => null) {
-  const sent: Array<{ claudeSessionId: string; live: { phase: string; tool: string | null; thinking: string; text: string } }> = [];
+  const sent: Array<{ claudeSessionId: string; live: { phase: string; tool: string | null; thinking: string; text: string; word?: string; elapsedMs?: number; tokens?: number } }> = [];
   const renamed: string[] = [];
   const e = engine(on, () => ({ mode: "remote", connected: true, title: "t", liveSocket: SOCKET }));
   on("http.fetch", (_, r) => {
@@ -329,8 +329,21 @@ test("en remoto, el turno principal sale en vivo por el socket: pensando, texto,
   expect(t.sent.every((s) => s.claudeSessionId === SESSION)).toBe(true);
   expect(t.sent.map((s) => s.live.phase)).toContain("tool");
   const tool = t.sent.find((s) => s.live.phase === "tool")!;
-  expect(tool.live).toEqual({ phase: "tool", tool: "Bash", thinking: "a ver", text: "Miro los tests" });
+  expect(tool.live).toMatchObject({ phase: "tool", tool: "Bash", thinking: "a ver", text: "Miro los tests", tokens: 5 });
+  expect(tool.live.elapsedMs).toBeGreaterThanOrEqual(0);
   expect(t.sent.at(-1)!.live).toEqual({ phase: "idle", tool: null, thinking: "", text: "" });
+});
+
+test("en vivo va la línea de estado: su palabra, el tiempo del turno y los tokens de todos sus pasos", async ($, on) => {
+  const t = await liveSession($, on, [{ kind: "text", index: 0, text: "x".repeat(400) }]);
+  await $.turn.start({ turnId: "t1", text: "hola" });
+  const ui = await $.ui.mount({ plugin: "landinem", component: "Spinner", props: { word: "Calculating", message: null, suffix: "…", mode: "thinking" }, surface: "terminal" } as never);
+  for await (const _ of $.turn.step({ turnId: "t1", index: 0, model: "m", messageCount: 1 } as never));
+  await t.clock.advance(84_000);
+  for await (const _ of $.turn.step({ turnId: "t1", index: 1, model: "m", messageCount: 3 } as never));
+  await t.clock.settle();
+  expect(t.sent.at(-1)!.live).toMatchObject({ word: "Calculating", elapsedMs: 84_000, tokens: 200 });
+  await ui.unmount();
 });
 
 test("el turno de un subagente no sale en vivo", async ($, on) => {

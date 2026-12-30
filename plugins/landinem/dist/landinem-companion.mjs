@@ -19126,15 +19126,27 @@ function channelBlocks(text) {
   });
   return { ours, rest };
 }
+var DECLARATION_START = MONITOR_DECLARATION.slice(0, 60);
+function noticeText(text) {
+  const summary = tag2(text, "summary");
+  const event = tag2(text, "event")?.split("\n").filter((line) => !line.startsWith(DECLARATION_START)).join("\n").replace(/&(lt|gt|amp);/g, (_, name) => ({ lt: "<", gt: ">", amp: "&" })[name]);
+  if (!event) return summary;
+  const monitor = /^Monitor event: "(.*)"$/.exec(summary ?? "")?.[1];
+  return clip(redact(monitor === void 0 ? `${summary ?? "Monitor event"}: ${event}` : `Monitor event: ${event} \xB7 ${monitor}`), TOOL_TEXT_MAX);
+}
+function duration3(ms) {
+  const s = Math.max(1, Math.round(ms / 1e3));
+  const [h, m] = [Math.floor(s / 3600), Math.floor(s % 3600 / 60)];
+  return [h ? `${h}h` : "", h || m ? `${m}m` : "", `${s % 60}s`].filter(Boolean).join(" ");
+}
 function saidIn(raw, mirrorTools) {
   const { ours, rest } = channelBlocks(raw);
   const text = rest.replace(REMINDER, "").replace(PASTED_TAG, "").trim();
   if (text === "") return ours;
   if (text.startsWith("<task-notification>")) {
     const web = [...text.matchAll(WEB_LINE)].map(([, seq, quoted]) => ({ kind: "prompt", text: JSON.parse(quoted), webSeq: Number(seq) }));
-    if (web.length) return [...ours, ...web];
-    const summary = tag2(text, "summary");
-    return summary && !text.includes("[landinem]") ? [...ours, { kind: "note", text: summary }] : ours;
+    const notice = noticeText(text);
+    return [...ours, ...web, ...notice ? [{ kind: "note", text: notice }] : []];
   }
   const command = tag2(text, "command-name");
   if (command !== void 0 && text.startsWith("<command-")) return [...ours, { kind: "prompt", text: `${command} ${tag2(text, "command-args") ?? ""}`.trim() }];
@@ -19197,7 +19209,12 @@ var TranscriptReader = class {
         return this.say(said, e.uuid, at);
       }
       case "system":
-        if (e.subtype === "turn_duration") this.idle();
+        if (e.subtype === "turn_duration") {
+          this.idle();
+          return typeof e.durationMs === "number" ? this.say([{ kind: "note", text: `\u273B Worked for ${duration3(e.durationMs)}` }], e.uuid, at) : [];
+        }
+        if ((e.subtype === "informational" || e.subtype === "away_summary") && typeof e.content === "string")
+          return this.say([{ kind: "note", text: e.subtype === "away_summary" ? `\u203B recap: ${e.content}` : e.content }], e.uuid, at);
         if (e.subtype === "compact_boundary") return this.say([{ kind: "note", text: "Conversation compacted" }], e.uuid, at);
         return e.subtype === "local_command" && typeof e.content === "string" ? this.say(saidIn(e.content, this.options.mirrorTools), e.uuid, at, false) : [];
       default:
@@ -19247,8 +19264,9 @@ var TranscriptReader = class {
   }
   assistant(e, uuid2, at) {
     if (e.isApiErrorMessage === true || e.message?.model === "<synthetic>" || !Array.isArray(e.message?.content)) {
-      if (e.isApiErrorMessage === true) this.idle();
-      return [];
+      if (e.isApiErrorMessage !== true) return [];
+      this.idle();
+      return this.say([{ kind: "note", text: redact(textOf(e.message?.content)) }], uuid2, at);
     }
     const out = [];
     this.state = "working";

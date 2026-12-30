@@ -89,10 +89,20 @@ function textOf(s: LandinemStatus, switched: boolean): string {
   return switched && typeof s.declaration === "string" ? `${line}\n\n${s.declaration}` : line;
 }
 
-type Live = { phase: "thinking" | "text" | "tool" | "idle"; tool: string | null; thinking: string; text: string };
+type Live = {
+  phase: "thinking" | "text" | "tool" | "idle";
+  tool: string | null;
+  thinking: string;
+  text: string;
+  /** La línea de estado de la terminal («Calculating… 1m 24s ↓ 1.6k tokens»): su palabra, lo que lleva el turno y lo escrito. */
+  word?: string;
+  elapsedMs?: number;
+  tokens?: number;
+};
 
 const IDLE: Live = { phase: "idle", tool: null, thinking: "", text: "" };
 const LIVE_EVERY_MS = 300;
+const WORD_MAX = 200;
 /** Los topes de la API: del texto en vivo va el final. */
 const LIVE_MAX = { thinking: 8_000, text: 16_000 } as const;
 /** La web retira lo que lleve 2 minutos sin noticias: una tool larga se repite antes. */
@@ -105,13 +115,36 @@ const CONNECTING_TICKS = 5;
 let timer: { cancel: () => void } | undefined;
 let socketTimer: { cancel: () => void } | undefined;
 /** El turno principal (sin `agentId`): lo acumulado, el último bloque de cada clase y el último envío. */
-let turn: { id: string; live: Live; blocks: { thinking: string; text: string }; sentAt: number; sentPhase: Live["phase"] | null } | undefined;
+let turn:
+  | {
+      id: string;
+      live: Live;
+      blocks: { thinking: string; text: string };
+      sentAt: number;
+      sentPhase: Live["phase"] | null;
+      startedAt: number;
+      /** Tokens de salida de los pasos ya acabados y caracteres del que está en curso. */
+      tokens: number;
+      chars: number;
+    }
+  | undefined;
+/** La palabra que la terminal pinta ahora en su línea de estado. */
+let word = "";
+const CHARS_PER_TOKEN = 4;
 /** Un solo envío en vuelo y, encima, solo el último: en conexiones paralelas uno corto adelantaría a otro largo anterior. */
 let liveInFlight = false;
 let livePending: { socket: string; live: Live } | undefined;
 /** El último nombre de la web que se intentó poner, para no repetirlo si Claude Code no lo acepta. */
 let renamed: string | undefined;
 let connecting = 0;
+
+/** Lo que hace el turno, con su línea de estado en `now`. */
+const liveNow = (t: NonNullable<typeof turn>, now: number): Live => ({
+  ...t.live,
+  ...(word ? { word } : {}),
+  elapsedMs: Math.max(0, Math.round(now - t.startedAt)),
+  tokens: t.tokens + Math.round(t.chars / CHARS_PER_TOKEN),
+});
 
 const tail = (s: string, max: number) => {
   const cut = s.slice(-max);
@@ -154,7 +187,7 @@ async function tick($: EngineInterface): Promise<void> {
   const now = await $.clock.now();
   if (turn && turn.sentPhase !== null && now - turn.sentAt >= LIVE_REPEAT_MS) {
     turn.sentAt = now;
-    sendLive($, socket, { ...turn.live });
+    sendLive($, socket, liveNow(turn, now));
   }
   const res = await $.http.fetch("http://landinem/rename", { socketPath: socket });
   const pending = res.ok ? (JSON.parse(res.text) as { claudeSessionId?: unknown; title?: unknown } | null) : null;
@@ -244,7 +277,10 @@ export const register: Register = (on) => {
   });
 
   on("turn.start", async ($, e, next) => {
-    if (!e.agentId) turn = { id: e.turnId, live: { ...IDLE }, blocks: { thinking: "", text: "" }, sentAt: -Infinity, sentPhase: null };
+    if (!e.agentId) {
+      word = "";
+      turn = { id: e.turnId, live: { ...IDLE }, blocks: { thinking: "", text: "" }, sentAt: -Infinity, sentPhase: null, startedAt: await $.clock.now(), tokens: 0, chars: 0 };
+    }
     return next(e);
   }).catch(($, e, next) => next(e));
 
@@ -258,14 +294,17 @@ export const register: Register = (on) => {
       if (turn !== own) return;
       own.sentAt = now;
       own.sentPhase = own.live.phase;
-      sendLive($, socket, { ...own.live });
+      sendLive($, socket, liveNow(own, now));
     };
     // Cada paso empieza de cero: lo que escribió el anterior ya está en la transcripción.
     own.live = { ...IDLE, phase: "thinking" };
     own.blocks = { thinking: "", text: "" };
+    own.chars = 0;
     send(await $.clock.now());
     const stream = next(e);
     for await (const chunk of stream) {
+      if (chunk.kind === "text" || chunk.kind === "thinking") own.chars += chunk.text.length;
+      else if (chunk.kind === "input") own.chars += chunk.json.length;
       if (chunk.kind === "text" || chunk.kind === "thinking" || chunk.kind === "tool") {
         if (chunk.kind === "tool") {
           own.live.phase = "tool";
@@ -284,6 +323,8 @@ export const register: Register = (on) => {
       yield chunk;
     }
     const result = await stream.result;
+    own.tokens += result.usage?.output_tokens ?? Math.round(own.chars / CHARS_PER_TOKEN);
+    own.chars = 0;
     send(await $.clock.now());
     return result;
   });
@@ -305,6 +346,12 @@ export const register: Register = (on) => {
     const s = await read($, status);
     if (s?.mode !== "remote" || typeof s.declaration !== "string") return composed;
     return { sections: [...composed.sections, { id: "landinem:monitor", text: s.declaration, scope: "session" as const }] };
+  }).catch(($, e, next) => next(e));
+
+  // Solo lee la palabra; la línea la sigue pintando Claude Code.
+  on("ui.render", { component: "Spinner" }, async ($, e, next) => {
+    word = (e.props.message ?? e.props.word).trim().slice(0, WORD_MAX);
+    return next(e);
   }).catch(($, e, next) => next(e));
 
   on("ui.render", { component: "AbovePrompt" }, async ($, e, next) => {
