@@ -388,7 +388,7 @@ const step = async ($: Engine, turnId: string, effort: string | undefined = "med
 test("cuenta el modelo, el esfuerzo y el contexto; el esfuerzo, desde el primer turno", async ($, on) => {
   const t = await liveSession($, on, []);
   await t.clock.advance(3_000);
-  expect(t.told).toEqual([{ claudeSessionId: SESSION, model: "claude-opus-5-6", effort: null, contextPercent: 41 }]);
+  expect(t.told).toEqual([{ claudeSessionId: SESSION, model: "claude-opus-5-6", effort: null, contextPercent: 41, weekPercent: null, weekResetsAt: null }]);
   await step($, "t1", "high");
   await t.clock.advance(3_000);
   expect(t.told.at(-1)).toMatchObject({ model: "claude-opus-5-6", effort: "high" });

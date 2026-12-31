@@ -10,6 +10,8 @@ export type LandinemStatus = {
   liveSocket?: string;
   /** En remoto: la declaración del monitor, que el mod pone en el prompt de sistema y en la respuesta al pasar a remoto. */
   declaration?: string;
+  /** En remoto: la carpeta de los adjuntos que la persona manda desde la web o el móvil. */
+  attachmentsDir?: string;
 };
 
 export type LandinemEffort = "low" | "medium" | "high" | "xhigh" | "max";

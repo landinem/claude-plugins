@@ -98,7 +98,7 @@ function textOf(s: LandinemStatus, switched: boolean): string {
 }
 
 type Live = {
-  phase: "thinking" | "text" | "tool" | "idle";
+  phase: "thinking" | "text" | "tool" | "compacting" | "idle";
   tool: string | null;
   thinking: string;
   text: string;
@@ -164,11 +164,33 @@ async function setOverride($: EngineInterface, next: LandinemOverride): Promise<
   if (JSON.stringify(await read($, override)) !== JSON.stringify(next)) await update($, override, () => next);
 }
 
+/** De los de Claude Code, solo los que no abren un panel en la terminal: con la persona lejos, la dejaría esperando. */
+const REMOTE_BUILTINS = new Set(["clear", "code-review", "compact", "context", "cost", "init", "loop", "review", "schedule", "security-review", "simplify", "usage"]);
+/** Vienen con Claude Code como plugin y también abren un panel; el nuestro cambia el modo, que desde fuera dejaría la sesión sin conexión. */
+const TERMINAL_ONLY = new Set(["diff", "landinem", "radio", "stickers"]);
+/** Lo último que Landinem guardó; se pierde al recargar y se vuelve a mandar. */
+let commandsSent = "";
+let commandsAt = -Infinity;
+const COMMANDS_EVERY_MS = 15_000;
+
+/** Cuenta al monitor los comandos `/` que se pueden pedir desde la web o el móvil, si han cambiado. */
+async function syncCommands($: EngineInterface, socket: string): Promise<void> {
+  const commands = (await $.command.list())
+    .filter((c) => (c.source === "builtin" ? REMOTE_BUILTINS.has(c.name) : !TERMINAL_ONLY.has(c.name)))
+    .map(({ name, description }) => ({ name, description: description.slice(0, 200) }));
+  const body = JSON.stringify({ claudeSessionId: await $.session.id(), commands });
+  if (body === commandsSent) return;
+  const res = await $.http.fetch("http://landinem/commands", { method: "POST", headers: { "content-type": "application/json" }, body, socketPath: socket });
+  if (res.ok) commandsSent = body;
+}
+
 /** Cuenta al monitor con qué trabaja la sesión y recoge lo elegido en la web. */
 async function syncSettings($: EngineInterface, socket: string): Promise<void> {
   const model = await terminalModel($);
   const chosen = await read($, override);
   const now: LandinemOverride = { model: stillValid(chosen.model, model), effort: stillValid(chosen.effort, terminalEffort) };
+  const usage = await $.session.usage();
+  const week = usage.rateLimits.find((limit) => limit.kind === "seven_day");
   const res = await $.http.fetch("http://landinem/settings", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -176,11 +198,18 @@ async function syncSettings($: EngineInterface, socket: string): Promise<void> {
       claudeSessionId: await $.session.id(),
       model: now.model?.value ?? model,
       effort: now.effort?.value ?? terminalEffort,
-      contextPercent: (await $.session.usage()).context.percent ?? null,
+      contextPercent: usage.context.percent ?? null,
+      weekPercent: week?.percentUsed ?? null,
+      weekResetsAt: week?.resetsAt ?? null,
     }),
     socketPath: socket,
   });
-  const pending = res.ok ? (JSON.parse(res.text) as { model?: unknown; effort?: unknown } | null) : null;
+  const pending = res.ok ? (JSON.parse(res.text) as { model?: unknown; effort?: unknown; command?: { command?: unknown; args?: unknown } | null } | null) : null;
+  const asked = pending?.command;
+  if (typeof asked?.command === "string") {
+    // Claude Code lo deja en cola hasta que la sesión esté libre: no se espera.
+    $.command.run({ command: asked.command, args: String(asked.args ?? "") }).catch(() => $.ui.log(`Landinem: /${asked.command}?`));
+  }
   if (typeof pending?.model === "string" && MODEL_ID.test(pending.model)) now.model = pending.model === model ? null : { value: pending.model, base: model };
   const effort = effortOf(pending?.effort);
   if (effort) now.effort = effort === terminalEffort ? null : { value: effort, base: terminalEffort };
@@ -239,6 +268,10 @@ async function tick($: EngineInterface): Promise<void> {
     sendLive($, socket, liveNow(turn, now));
   }
   await syncSettings($, socket).catch(() => {});
+  if (now - commandsAt >= COMMANDS_EVERY_MS) {
+    commandsAt = now;
+    await syncCommands($, socket).catch(() => {});
+  }
   const res = await $.http.fetch("http://landinem/rename", { socketPath: socket });
   const pending = res.ok ? (JSON.parse(res.text) as { claudeSessionId?: unknown; title?: unknown } | null) : null;
   if (typeof pending?.title !== "string") {
@@ -400,6 +433,22 @@ export const register: Register = (on) => {
     return next(e);
   }).catch(($, e, next) => next(e));
 
+  // Compactar tarda minutos y no escribe nada en la transcripción hasta el final.
+  on("session.compact", async ($, e, next) => {
+    const socket = e.agentId || e.trigger === "precompute" ? undefined : (await read($, status))?.liveSocket;
+    if (!socket) return next(e);
+    const startedAt = await $.clock.now();
+    const send = async () => sendLive($, socket, { ...IDLE, phase: "compacting", elapsedMs: Math.round((await $.clock.now()) - startedAt) });
+    await send();
+    const again = $.clock.every(LIVE_REPEAT_MS, () => void send());
+    try {
+      return await next(e);
+    } finally {
+      again.cancel();
+      sendLive($, socket, turn ? liveNow(turn, await $.clock.now()) : IDLE);
+    }
+  });
+
   // En remoto, por cualquier camino (comando, botón, «Arrancar en remoto»), la declaración va al final del prompt de
   // sistema. Solo lee el estado guardado: nada de procesos al componer.
   on("prompt.compose", async ($, e, next) => {
@@ -407,6 +456,15 @@ export const register: Register = (on) => {
     const s = await read($, status);
     if (s?.mode !== "remote" || typeof s.declaration !== "string") return composed;
     return { sections: [...composed.sections, { id: "landinem:monitor", text: s.declaration, scope: "session" as const }] };
+  }).catch(($, e, next) => next(e));
+
+  // Los adjuntos los mandó la persona a esta sesión: leerlos no pide permiso aunque estén fuera de la carpeta de trabajo.
+  on("tool.check", { tool: "Read" }, async ($, e, next) => {
+    const verdict = await next(e);
+    const dir = (await read($, status))?.attachmentsDir;
+    const path = (e.input as { file_path?: unknown } | null)?.file_path;
+    const own = dir && typeof path === "string" && path.startsWith(`${dir}/`) && !path.slice(dir.length + 1).includes("/");
+    return verdict.decision === "ask" && own ? { decision: "allow" as const } : verdict;
   }).catch(($, e, next) => next(e));
 
   // Solo lee la palabra; la línea la sigue pintando Claude Code.
