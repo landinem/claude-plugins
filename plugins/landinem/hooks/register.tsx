@@ -191,20 +191,34 @@ async function syncSettings($: EngineInterface, socket: string): Promise<void> {
   const now: LandinemOverride = { model: stillValid(chosen.model, model), effort: stillValid(chosen.effort, terminalEffort) };
   const usage = await $.session.usage();
   const week = usage.rateLimits.find((limit) => limit.kind === "seven_day");
+  const id = await $.session.id();
   const res = await $.http.fetch("http://landinem/settings", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      claudeSessionId: await $.session.id(),
+      claudeSessionId: id,
       model: now.model?.value ?? model,
       effort: now.effort?.value ?? terminalEffort,
       contextPercent: usage.context.percent ?? null,
       weekPercent: week?.percentUsed ?? null,
       weekResetsAt: week?.resetsAt ?? null,
+      submits: true,
     }),
     socketPath: socket,
   });
-  const pending = res.ok ? (JSON.parse(res.text) as { model?: unknown; effort?: unknown; command?: { command?: unknown; args?: unknown } | null } | null) : null;
+  const pending = res.ok
+    ? (JSON.parse(res.text) as { model?: unknown; effort?: unknown; command?: { command?: unknown; args?: unknown } | null; messages?: unknown } | null)
+    : null;
+  for (const m of Array.isArray(pending?.messages) ? (pending.messages as Array<{ seq?: unknown; text?: unknown } | null>) : []) {
+    if (typeof m?.text !== "string") continue;
+    // Lo que la persona escribe en la web entra como si lo tecleara aquí: un turno suyo, en cuanto la sesión esté libre.
+    const refuse = () =>
+      void $.http
+        .fetch("http://landinem/refused", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ claudeSessionId: id, seq: m.seq }), socketPath: socket })
+        .catch(() => {});
+    // Sin esperar: con un turno en marcha, Claude Code lo deja en cola.
+    $.prompt.submit({ text: m.text, asUser: true }).then((r) => void (r.drop !== undefined && refuse()), refuse);
+  }
   const asked = pending?.command;
   if (typeof asked?.command === "string") {
     // Claude Code lo deja en cola hasta que la sesión esté libre: no se espera.

@@ -18689,6 +18689,9 @@ async function attachmentsNote(deps, event) {
 
 // src/companion/commands.ts
 import { join as join5 } from "node:path";
+var MOD_ALIVE_MS = 1e4;
+var MOD_PICK_TIMEOUT_MS = 1e4;
+var REMEMBERED_MAX = 100;
 var NAME = /^[\p{L}\p{N}_:.-]{1,120}$/u;
 var TYPED = /^\/([^\s/]+)(?:\s([\s\S]*))?$/;
 var MAX_COMMANDS = 500;
@@ -18712,13 +18715,57 @@ async function commandIn(dataDir, processKey2, event) {
 function createCommandQueue() {
   const waiting = [];
   const asked = [];
+  const offered = /* @__PURE__ */ new Map();
+  const taken = /* @__PURE__ */ new Map();
+  let submitsAt = -Infinity;
   return {
+    /** El mod ha sondeado y sabe enviar prompts. */
+    modSubmits() {
+      submitsAt = Date.now();
+    },
+    /**
+     * Deja el mensaje para que el mod lo envíe como turno de la persona. `null` sin mod que lo haga: lo imprime quien
+     * llama. Si no, resuelve cuando el mod lo recoge o, pasado el plazo, tras `print`; `print` corre como mucho una vez.
+     */
+    offer(message, print, timeoutMs = MOD_PICK_TIMEOUT_MS) {
+      if (Date.now() - submitsAt > MOD_ALIVE_MS) return null;
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          if (offered.delete(message.seq)) print();
+          resolve();
+        }, timeoutMs);
+        offered.set(message.seq, {
+          text: message.text,
+          taken: () => {
+            clearTimeout(timer);
+            asked.push({ text: message.text.trim(), seq: message.seq });
+            taken.set(message.seq, print);
+            if (taken.size > REMEMBERED_MAX) taken.delete(taken.keys().next().value);
+            resolve();
+          }
+        });
+      });
+    },
+    /** Los mensajes por enviar, en orden; salen una vez. */
+    takeMessages() {
+      const out = [...offered].map(([seq, { text, taken: done }]) => (done(), { seq, text }));
+      offered.clear();
+      return out;
+    },
+    /** El mod no pudo enviar uno que recogió (un hook lo paró, Claude Code no lo admitió): lo imprime el monitor. */
+    refused(seq) {
+      const print = taken.get(seq);
+      if (!taken.delete(seq)) return;
+      const at = asked.findIndex((a) => a.seq === seq);
+      if (at >= 0) asked.splice(at, 1);
+      print();
+    },
     add(pending, seq) {
       waiting.push(pending);
       asked.push({ text: `/${pending.command} ${pending.args}`.trim(), seq });
     },
     next: () => waiting.shift() ?? null,
-    /** El `seq` del mensaje de la web que pidió ese comando: con él la transcripción no lo repite. */
+    /** El `seq` del mensaje de la web que pidió ese comando o trajo ese texto: con él la transcripción no lo repite. */
     claim(text) {
       const at = asked.findIndex((a) => a.text === text);
       return at < 0 ? void 0 : asked.splice(at, 1)[0].seq;
@@ -18762,6 +18809,7 @@ ${value}` : value;
   }
 }
 var sleep = (ms, signal) => new Promise((done) => {
+  if (signal?.aborted) return done();
   const onAbort = () => (clearTimeout(timer), done());
   const timer = setTimeout(() => (signal?.removeEventListener("abort", onAbort), done()), ms);
   signal?.addEventListener("abort", onAbort, { once: true });
@@ -19036,7 +19084,7 @@ async function startLiveSocket(deps) {
   const reply = (res, status, body) => body === void 0 ? res.writeHead(status).end() : res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   async function handle(req, res) {
     const route = `${req.method} ${req.url}`;
-    if (route !== "POST /live" && route !== "GET /rename" && route !== "POST /settings" && route !== "POST /commands") return void (req.resume(), reply(res, 404));
+    if (route !== "POST /live" && route !== "GET /rename" && route !== "POST /settings" && route !== "POST /commands" && route !== "POST /refused") return void (req.resume(), reply(res, 404));
     if (!await deps.isRemote()) return void (req.resume(), reply(res, 409));
     if (route === "GET /rename") return void reply(res, 200, deps.pendingRename());
     const raw = await readBody(req);
@@ -19046,7 +19094,12 @@ async function startLiveSocket(deps) {
     if (typeof claudeSessionId !== "string" || !SESSION_ID.test(claudeSessionId)) return void reply(res, 400);
     if (route === "POST /settings") {
       const wanted = await deps.settings(claudeSessionId, settingsOf(body));
-      return void reply(res, 200, { ...wanted, command: deps.nextCommand() });
+      return void reply(res, 200, { ...wanted, command: deps.nextCommand(), ...body.submits === true ? { messages: deps.takeMessages() } : {} });
+    }
+    if (route === "POST /refused") {
+      if (!Number.isInteger(body.seq)) return void reply(res, 400);
+      deps.refused(body.seq);
+      return void reply(res, 204);
     }
     if (route === "POST /commands") {
       const saved = await deps.commands(claudeSessionId, commandsOf(body.commands)).then(() => true, () => false);
@@ -19403,7 +19456,7 @@ var TranscriptReader = class {
   say(said, uuid2, at, opensTurn = true) {
     const out = [];
     for (const { kind, text, webSeq: told } of said) {
-      const webSeq = told ?? (kind === "prompt" && text.startsWith("/") ? this.options.claimCommand?.(text) : void 0);
+      const webSeq = told ?? (kind === "prompt" ? this.options.claimCommand?.(text) : void 0);
       for (let i = 0; i < text.length; i += TEXT_MAX) {
         const part = text.slice(i, i + TEXT_MAX);
         if (part.trim() === "") continue;
@@ -19753,7 +19806,7 @@ async function runMonitor(options) {
   }, options.parentCheckMs ?? 1e4);
   const mirror = options.client ? null : await startMirror(options, key, life.signal);
   try {
-    await follow({ ...options, signal: life.signal, onRenamed: mirror?.ask, onSettings: mirror?.askSettings, onCommand: mirror?.runCommand }, key);
+    await follow({ ...options, signal: life.signal, onRenamed: mirror?.ask, onSettings: mirror?.askSettings, onCommand: mirror?.runCommand, onMessage: mirror?.offerMessage }, key);
   } finally {
     end();
     await mirror?.close();
@@ -19795,6 +19848,8 @@ async function startMirror({ dataDir, env }, processKey2, signal) {
     post: (body) => post("/hook/live", body),
     settings: settings.report,
     nextCommand: commands.next,
+    takeMessages: () => (commands.modSubmits(), commands.takeMessages()),
+    refused: commands.refused,
     commands: async (claudeSessionId, list) => {
       await saveCommands(dataDir, processKey2, list);
       await post("/hook/commands", { claudeSessionId, commands: list });
@@ -19806,6 +19861,7 @@ async function startMirror({ dataDir, env }, processKey2, signal) {
     ask: transcript.ask,
     askSettings: settings.ask,
     runCommand: commands.add,
+    offerMessage: commands.offer,
     close: async () => {
       clearInterval(renew);
       await transcript.done;
@@ -19832,6 +19888,7 @@ async function follow(options, key) {
   let lastSeq = await readCursor(cursorFile);
   let written = lastSeq;
   const held = /* @__PURE__ */ new Map();
+  const handed = /* @__PURE__ */ new Set();
   let timedOutAt = null;
   let wait = backoffMs;
   let revoked = false;
@@ -19858,7 +19915,7 @@ ${line}` : line);
   const save = async (seq) => {
     if (seq !== null && (lastSeq === null || seq > lastSeq)) lastSeq = seq;
     if (lastSeq === null) return;
-    const cursor = held.size ? Math.min(lastSeq, Math.min(...held.keys()) - 1) : lastSeq;
+    const cursor = held.size || handed.size ? Math.min(lastSeq, Math.min(...held.keys(), ...handed) - 1) : lastSeq;
     if (written !== null && cursor <= written) return;
     written = cursor;
     await writeCursor(cursorFile, cursor).catch(() => logFailure(dataDir, "monitor cursor"));
@@ -19983,7 +20040,14 @@ ${line}` : line);
           const note = said && ownerMessage(event) ? await attachmentsNote({ dataDir, env, processKey: key }, event) : "";
           const line = note ? `${said} ${note}` : said;
           if (line && ownerMessage(event) && (await channel()).delivers) held.set(seq, { line, at: Date.now() });
-          else if (line) await emit(line);
+          else if (line) {
+            const text = ownerMessage(event) ? [event.text.trim() && event.text, note].filter(Boolean).join("\n\n") : "";
+            const picked = text && typeof messageSeq === "number" ? options.onMessage?.({ seq: messageSeq, text }, () => void isRemote(dataDir, key).then((remote) => remote ? emit(line) : void 0)) : null;
+            if (picked) {
+              handed.add(seq);
+              void picked.then(() => (handed.delete(seq), save(null)));
+            } else await emit(line);
+          }
           await save(seq);
         }
         if (revoked) unbound();

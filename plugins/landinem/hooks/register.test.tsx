@@ -388,7 +388,7 @@ const step = async ($: Engine, turnId: string, effort: string | undefined = "med
 test("cuenta el modelo, el esfuerzo y el contexto; el esfuerzo, desde el primer turno", async ($, on) => {
   const t = await liveSession($, on, []);
   await t.clock.advance(3_000);
-  expect(t.told).toEqual([{ claudeSessionId: SESSION, model: "claude-opus-5-6", effort: null, contextPercent: 41, weekPercent: null, weekResetsAt: null }]);
+  expect(t.told).toEqual([{ claudeSessionId: SESSION, model: "claude-opus-5-6", effort: null, contextPercent: 41, weekPercent: null, weekResetsAt: null, submits: true }]);
   await step($, "t1", "high");
   await t.clock.advance(3_000);
   expect(t.told.at(-1)).toMatchObject({ model: "claude-opus-5-6", effort: "high" });
@@ -452,4 +452,24 @@ test("nada que no sea un id de Claude o un nivel conocido llega a la petición",
   await t.clock.advance(3_000);
   await step($, "t1");
   expect(t.steps).toEqual([{ model: "claude-opus-5-6", effort: "medium" }]);
+});
+
+test("un mensaje de la web entra como un turno de la persona; el que Claude Code no admite vuelve al monitor", async ($, on) => {
+  let pending: unknown = { model: null, effort: null, messages: [{ seq: 7, text: "hola\ndesde la web" }, { seq: 8, text: "parado" }, { seq: 9 }] };
+  const submitted: Array<{ text: string; origin: unknown }> = [];
+  on("prompt.submit", (_, e) => {
+    submitted.push({ text: e.text, origin: e.origin });
+    return e.text === "parado" ? { drop: "no" } : { text: e.text };
+  });
+  const t = await liveSession($, on, [], undefined, () => pending);
+  await t.clock.advance(3_000);
+  pending = { model: null, effort: null, messages: [] };
+  await t.clock.advance(3_000);
+  await t.clock.settle();
+  expect(t.told.every((body) => body.submits === true)).toBe(true);
+  expect(submitted).toEqual([
+    { text: "hola\ndesde la web", origin: { kind: "plugin", name: "landinem", asUser: true } },
+    { text: "parado", origin: { kind: "plugin", name: "landinem", asUser: true } },
+  ]);
+  expect(t.sent).toContainEqual({ claudeSessionId: SESSION, seq: 8 });
 });
