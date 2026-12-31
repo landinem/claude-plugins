@@ -116,12 +116,16 @@ const LIVE_MAX = { thinking: 8_000, text: 16_000 } as const;
 /** La web retira lo que lleve 2 minutos sin noticias: una tool larga se repite antes. */
 const LIVE_REPEAT_MS = 60_000;
 const SOCKET_EVERY_MS = 3_000;
+/** Cada cuánto se miran los mensajes de la web: la persona no debe notar la espera. */
+const PENDING_EVERY_MS = 250;
 /** Cuántas veces seguidas se busca el socket antes de dejarlo para el refresco de 30 s. */
 const CONNECTING_TICKS = 5;
 
 // Se pierden al recargar el módulo (y con ellos los relojes): los vuelve a armar el primer hook que llegue.
 let timer: { cancel: () => void } | undefined;
 let socketTimer: { cancel: () => void } | undefined;
+let pendingTimer: { cancel: () => void } | undefined;
+let pendingInFlight = false;
 /** El turno principal (sin `agentId`): lo acumulado, el último bloque de cada clase y el último envío. */
 let turn:
   | {
@@ -184,32 +188,15 @@ async function syncCommands($: EngineInterface, socket: string): Promise<void> {
   if (res.ok) commandsSent = body;
 }
 
-/** Cuenta al monitor con qué trabaja la sesión y recoge lo elegido en la web. */
-async function syncSettings($: EngineInterface, socket: string): Promise<void> {
-  const model = await terminalModel($);
-  const chosen = await read($, override);
-  const now: LandinemOverride = { model: stillValid(chosen.model, model), effort: stillValid(chosen.effort, terminalEffort) };
-  const usage = await $.session.usage();
-  const week = usage.rateLimits.find((limit) => limit.kind === "seven_day");
+/** Recoge del monitor los mensajes y los comandos `/` que la persona mandó desde la web. */
+async function takePending($: EngineInterface): Promise<void> {
+  const socket = (await read($, status))?.liveSocket;
+  if (!socket) return;
+  const res = await $.http.fetch("http://landinem/pending", { socketPath: socket });
+  if (!res.ok) return;
+  const { command, messages } = JSON.parse(res.text) as { command?: { command?: unknown; args?: unknown } | null; messages?: unknown };
   const id = await $.session.id();
-  const res = await $.http.fetch("http://landinem/settings", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      claudeSessionId: id,
-      model: now.model?.value ?? model,
-      effort: now.effort?.value ?? terminalEffort,
-      contextPercent: usage.context.percent ?? null,
-      weekPercent: week?.percentUsed ?? null,
-      weekResetsAt: week?.resetsAt ?? null,
-      submits: true,
-    }),
-    socketPath: socket,
-  });
-  const pending = res.ok
-    ? (JSON.parse(res.text) as { model?: unknown; effort?: unknown; command?: { command?: unknown; args?: unknown } | null; messages?: unknown } | null)
-    : null;
-  for (const m of Array.isArray(pending?.messages) ? (pending.messages as Array<{ seq?: unknown; text?: unknown } | null>) : []) {
+  for (const m of Array.isArray(messages) ? (messages as Array<{ seq?: unknown; text?: unknown } | null>) : []) {
     if (typeof m?.text !== "string") continue;
     // Lo que la persona escribe en la web entra como si lo tecleara aquí: un turno suyo, en cuanto la sesión esté libre.
     const refuse = () =>
@@ -219,11 +206,41 @@ async function syncSettings($: EngineInterface, socket: string): Promise<void> {
     // Sin esperar: con un turno en marcha, Claude Code lo deja en cola.
     $.prompt.submit({ text: m.text, asUser: true }).then((r) => void (r.drop !== undefined && refuse()), refuse);
   }
-  const asked = pending?.command;
-  if (typeof asked?.command === "string") {
+  if (typeof command?.command === "string") {
     // Claude Code lo deja en cola hasta que la sesión esté libre: no se espera.
-    $.command.run({ command: asked.command, args: String(asked.args ?? "") }).catch(() => $.ui.log(`Landinem: /${asked.command}?`));
+    $.command.run({ command: command.command, args: String(command.args ?? "") }).catch(() => $.ui.log(`Landinem: /${command.command}?`));
   }
+}
+
+/** El de la configuración para ese modelo: lo que se enseña hasta que una petición dice el de verdad. */
+async function configuredEffort($: EngineInterface, model: string): Promise<LandinemEffort | null> {
+  const byModel = (await $.settings.read({ key: "modelSettings" })) as Record<string, { effortLevel?: unknown } | undefined> | undefined;
+  return effortOf(byModel?.[model]?.effortLevel) ?? effortOf(await $.settings.read({ key: "effortLevel" }));
+}
+
+/** Cuenta al monitor con qué trabaja la sesión y recoge lo elegido en la web. */
+async function syncSettings($: EngineInterface, socket: string): Promise<void> {
+  const model = await terminalModel($);
+  const chosen = await read($, override);
+  const now: LandinemOverride = { model: stillValid(chosen.model, model), effort: stillValid(chosen.effort, terminalEffort) };
+  const usage = await $.session.usage();
+  const week = usage.rateLimits.find((limit) => limit.kind === "seven_day");
+  const configured = terminalEffort ? null : await configuredEffort($, model).catch(() => null);
+  const res = await $.http.fetch("http://landinem/settings", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      claudeSessionId: await $.session.id(),
+      model: now.model?.value ?? model,
+      effort: now.effort?.value ?? terminalEffort,
+      configuredEffort: configured,
+      contextPercent: usage.context.percent ?? null,
+      weekPercent: week?.percentUsed ?? null,
+      weekResetsAt: week?.resetsAt ?? null,
+    }),
+    socketPath: socket,
+  });
+  const pending = res.ok ? (JSON.parse(res.text) as { model?: unknown; effort?: unknown } | null) : null;
   if (typeof pending?.model === "string" && MODEL_ID.test(pending.model)) now.model = pending.model === model ? null : { value: pending.model, base: model };
   const effort = effortOf(pending?.effort);
   if (effort) now.effort = effort === terminalEffort ? null : { value: effort, base: terminalEffort };
@@ -327,10 +344,17 @@ async function companion($: EngineInterface, action: Action, refresh = false): P
 /** La acción que alterna según el último estado. */
 const toggle = async ($: EngineInterface): Promise<Action> => ((await read($, status))?.mode === "remote" ? "off" : "on");
 
-/** El refresco cada 30 s y el del socket, uno de cada por instancia del módulo. */
+/** El refresco cada 30 s, el del socket y el de los mensajes, uno de cada por instancia del módulo. */
 function arm($: EngineInterface): void {
   timer ??= $.clock.every(30_000, () => void companion($, "status", true));
   socketTimer ??= $.clock.every(SOCKET_EVERY_MS, () => void tick($).catch(() => {}));
+  pendingTimer ??= $.clock.every(PENDING_EVERY_MS, () => {
+    if (pendingInFlight) return;
+    pendingInFlight = true;
+    void takePending($)
+      .catch(() => {})
+      .finally(() => (pendingInFlight = false));
+  });
 }
 
 /** Comando, reloj y primer estado; solo en la terminal, donde hay `$.process`. Repetirlo no duplica nada. */

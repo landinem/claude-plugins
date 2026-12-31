@@ -291,7 +291,7 @@ for (const failure of ["deny", "garbage"] as const) {
 const SOCKET = "/datos/run/x.sock";
 
 /** Una sesión en remoto con el monitor conectado, cuyo turno emite `chunks`; `sent` son los estados en vivo que recibe el socket. */
-async function liveSession($: Engine, on: On, chunks: unknown[], rename: () => unknown = () => null, pending: () => unknown = () => ({ model: null, effort: null })) {
+async function liveSession($: Engine, on: On, chunks: unknown[], rename: () => unknown = () => null, pending: () => unknown = () => ({ model: null, effort: null }), waiting: () => unknown = () => ({ command: null, messages: [] })) {
   const sent: Array<{ claudeSessionId: string; live: { phase: string; tool: string | null; thinking: string; text: string; word?: string; elapsedMs?: number; tokens?: number } }> = [];
   const renamed: string[] = [];
   /** Lo que cuenta el mod en cada latido, y el modelo y el esfuerzo de cada petición. */
@@ -307,6 +307,7 @@ async function liveSession($: Engine, on: On, chunks: unknown[], rename: () => u
   on("http.fetch", (_, r) => {
     expect(r.init?.socketPath).toBe(SOCKET);
     if (r.url.endsWith("/rename")) return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(rename()) } };
+    if (r.url.endsWith("/pending")) return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(waiting()) } };
     if (r.url.endsWith("/settings")) {
       told.push(JSON.parse(String(r.init?.body ?? "")));
       return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(pending()) } };
@@ -385,13 +386,14 @@ const step = async ($: Engine, turnId: string, effort: string | undefined = "med
   for await (const _ of $.turn.step({ turnId, index: 0, model: "claude-opus-5-6", effort, messageCount: 1, agentId } as never));
 };
 
-test("cuenta el modelo, el esfuerzo y el contexto; el esfuerzo, desde el primer turno", async ($, on) => {
+test("cuenta el modelo, el esfuerzo y el contexto; hasta el primer turno, el esfuerzo configurado para ese modelo", async ($, on) => {
+  on("settings.read", () => ({ value: { effortLevel: "low", modelSettings: { "claude-opus-5-6": { effortLevel: "xhigh" } } } }) as never);
   const t = await liveSession($, on, []);
   await t.clock.advance(3_000);
-  expect(t.told).toEqual([{ claudeSessionId: SESSION, model: "claude-opus-5-6", effort: null, contextPercent: 41, weekPercent: null, weekResetsAt: null, submits: true }]);
+  expect(t.told).toEqual([{ claudeSessionId: SESSION, model: "claude-opus-5-6", effort: null, configuredEffort: "xhigh", contextPercent: 41, weekPercent: null, weekResetsAt: null }]);
   await step($, "t1", "high");
   await t.clock.advance(3_000);
-  expect(t.told.at(-1)).toMatchObject({ model: "claude-opus-5-6", effort: "high" });
+  expect(t.told.at(-1)).toMatchObject({ model: "claude-opus-5-6", effort: "high", configuredEffort: null });
 });
 
 test("lo elegido en la web va en las peticiones del turno principal, sin comandos ni tocar a los subagentes", async ($, on) => {
@@ -455,18 +457,19 @@ test("nada que no sea un id de Claude o un nivel conocido llega a la petición",
 });
 
 test("un mensaje de la web entra como un turno de la persona; el que Claude Code no admite vuelve al monitor", async ($, on) => {
-  let pending: unknown = { model: null, effort: null, messages: [{ seq: 7, text: "hola\ndesde la web" }, { seq: 8, text: "parado" }, { seq: 9 }] };
+  let waiting: unknown = { command: null, messages: [{ seq: 7, text: "hola\ndesde la web" }, { seq: 8, text: "parado" }, { seq: 9 }] };
   const submitted: Array<{ text: string; origin: unknown }> = [];
   on("prompt.submit", (_, e) => {
     submitted.push({ text: e.text, origin: e.origin });
     return e.text === "parado" ? { drop: "no" } : { text: e.text };
   });
-  const t = await liveSession($, on, [], undefined, () => pending);
-  await t.clock.advance(3_000);
-  pending = { model: null, effort: null, messages: [] };
-  await t.clock.advance(3_000);
+  const t = await liveSession($, on, [], undefined, undefined, () => {
+    const now = waiting;
+    waiting = { command: null, messages: [] };
+    return now;
+  });
+  await t.clock.advance(250);
   await t.clock.settle();
-  expect(t.told.every((body) => body.submits === true)).toBe(true);
   expect(submitted).toEqual([
     { text: "hola\ndesde la web", origin: { kind: "plugin", name: "landinem", asUser: true } },
     { text: "parado", origin: { kind: "plugin", name: "landinem", asUser: true } },

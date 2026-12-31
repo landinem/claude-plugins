@@ -18691,6 +18691,7 @@ async function attachmentsNote(deps, event) {
 import { join as join5 } from "node:path";
 var MOD_ALIVE_MS = 1e4;
 var MOD_PICK_TIMEOUT_MS = 1e4;
+var MOD_FIRST_PICK_MS = 2e4;
 var REMEMBERED_MAX = 100;
 var NAME = /^[\p{L}\p{N}_:.-]{1,120}$/u;
 var TYPED = /^\/([^\s/]+)(?:\s([\s\S]*))?$/;
@@ -18712,12 +18713,13 @@ async function commandIn(dataDir, processKey2, event) {
   const names = (await readJson(commandsPath(dataDir, processKey2)))?.names;
   return Array.isArray(names) && names.includes(command) ? { command, args: args.trim() } : null;
 }
-function createCommandQueue() {
+function createCommandQueue(firstPickMs = MOD_FIRST_PICK_MS) {
   const waiting = [];
   const asked = [];
   const offered = /* @__PURE__ */ new Map();
   const taken = /* @__PURE__ */ new Map();
-  let submitsAt = -Infinity;
+  let submitsAt = null;
+  let gaveUp = firstPickMs === 0;
   return {
     /** El mod ha sondeado y sabe enviar prompts. */
     modSubmits() {
@@ -18727,10 +18729,11 @@ function createCommandQueue() {
      * Deja el mensaje para que el mod lo envíe como turno de la persona. `null` sin mod que lo haga: lo imprime quien
      * llama. Si no, resuelve cuando el mod lo recoge o, pasado el plazo, tras `print`; `print` corre como mucho una vez.
      */
-    offer(message, print, timeoutMs = MOD_PICK_TIMEOUT_MS) {
-      if (Date.now() - submitsAt > MOD_ALIVE_MS) return null;
+    offer(message, print, timeoutMs = submitsAt === null ? firstPickMs : MOD_PICK_TIMEOUT_MS) {
+      if (submitsAt === null ? gaveUp : Date.now() - submitsAt > MOD_ALIVE_MS) return null;
       return new Promise((resolve) => {
         const timer = setTimeout(() => {
+          if (submitsAt === null) gaveUp = true;
           if (offered.delete(message.seq)) print();
           resolve();
         }, timeoutMs);
@@ -18900,6 +18903,21 @@ async function setRemote(dataDir, processKey2, remote, extra = {}) {
   const since = prev?.remote === true && typeof prev.since === "number" ? prev.since : Date.now();
   await writeJson(path, { remote, ...remote ? { since } : {}, ...extra }, 384);
 }
+var WAKE_MAX_AGE_MS = 2 * 6e4;
+var wakePath = (dataDir, claudeSessionId) => join6(dataDir, "run", `wake-${claudeSessionId}.json`);
+async function leaveWake(dataDir, claudeSessionId, after) {
+  await ensureDir2(join6(dataDir, "run"));
+  await writeJson(wakePath(dataDir, claudeSessionId), { after, at: Date.now() }, 384);
+}
+async function takeWake(dataDir, processKey2, claudeSessionId) {
+  const path = wakePath(dataDir, claudeSessionId);
+  const wake = await readJson(path);
+  if (!wake) return;
+  await rm4(path, { force: true });
+  if (typeof wake.at !== "number" || Date.now() - wake.at > WAKE_MAX_AGE_MS || !Number.isInteger(wake.after)) return;
+  await writeCursor(join6(dataDir, "cursors", `${processKey2}.json`), wake.after);
+  await setRemote(dataDir, processKey2, true);
+}
 async function restartRemoteSince(dataDir, processKey2) {
   const path = remoteMarkPath(dataDir, processKey2);
   const raw = await readJson(path);
@@ -19021,8 +19039,8 @@ function createSettingsSync(deps) {
       sent = "";
       retryAt = 0;
     },
-    report: async (claudeSessionId, settings) => {
-      const body = { claudeSessionId, ...settings };
+    report: async (claudeSessionId, settings, likelyEffort = null) => {
+      const body = { claudeSessionId, ...settings, effort: settings.effort ?? likelyEffort };
       const key = JSON.stringify(body);
       if (key !== sent && !busy && Date.now() >= retryAt) {
         busy = true;
@@ -19084,18 +19102,16 @@ async function startLiveSocket(deps) {
   const reply = (res, status, body) => body === void 0 ? res.writeHead(status).end() : res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   async function handle(req, res) {
     const route = `${req.method} ${req.url}`;
-    if (route !== "POST /live" && route !== "GET /rename" && route !== "POST /settings" && route !== "POST /commands" && route !== "POST /refused") return void (req.resume(), reply(res, 404));
+    if (route !== "POST /live" && route !== "GET /rename" && route !== "GET /pending" && route !== "POST /settings" && route !== "POST /commands" && route !== "POST /refused") return void (req.resume(), reply(res, 404));
     if (!await deps.isRemote()) return void (req.resume(), reply(res, 409));
     if (route === "GET /rename") return void reply(res, 200, deps.pendingRename());
+    if (route === "GET /pending") return void reply(res, 200, { command: deps.nextCommand(), messages: deps.takeMessages() });
     const raw = await readBody(req);
     if (raw === null) return void reply(res, 413);
     const body = JSON.parse(raw) ?? {};
     const { claudeSessionId, live } = body;
     if (typeof claudeSessionId !== "string" || !SESSION_ID.test(claudeSessionId)) return void reply(res, 400);
-    if (route === "POST /settings") {
-      const wanted = await deps.settings(claudeSessionId, settingsOf(body));
-      return void reply(res, 200, { ...wanted, command: deps.nextCommand(), ...body.submits === true ? { messages: deps.takeMessages() } : {} });
-    }
+    if (route === "POST /settings") return void reply(res, 200, await deps.settings(claudeSessionId, settingsOf(body), effortOf(body.configuredEffort)));
     if (route === "POST /refused") {
       if (!Number.isInteger(body.seq)) return void reply(res, 400);
       deps.refused(body.seq);
@@ -19545,6 +19561,29 @@ async function renewRunFiles(dataDir, processKey2) {
   })));
 }
 var clearCurrentSession = (dataDir, processKey2) => rm6(currentPath(dataDir, processKey2), { force: true });
+var EFFORT_TAIL_BYTES = 2 * 1024 * 1024;
+async function lastEffort(session, env, home) {
+  const path = await transcriptOf(session.transcriptPath, session.claudeSessionId, env, home);
+  if (!path) return null;
+  const file = await open2(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile()) return null;
+    const length = Math.min(info.size, EFFORT_TAIL_BYTES);
+    const { buffer, bytesRead } = await file.read(Buffer.alloc(length), 0, length, info.size - length);
+    for (const line of buffer.toString("utf8", 0, bytesRead).split("\n").reverse()) {
+      if (!line.includes('"effort"')) continue;
+      try {
+        const { type, effort, isSidechain } = JSON.parse(line);
+        if (type === "assistant" && isSidechain !== true && effortOf(effort)) return effortOf(effort);
+      } catch {
+      }
+    }
+    return null;
+  } finally {
+    await file.close();
+  }
+}
 async function readLines(path, offset) {
   const file = await open2(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -19815,9 +19854,9 @@ async function runMonitor(options) {
   }
 }
 var RENEW_MS = 60 * 6e4;
-async function startMirror({ dataDir, env }, processKey2, signal) {
+async function startMirror({ dataDir, env, modFirstPickMs }, processKey2, signal) {
   let rename5 = null;
-  const commands = createCommandQueue();
+  const commands = createCommandQueue(modFirstPickMs);
   const transcript = followTranscript({
     claimCommand: commands.claim,
     dataDir,
@@ -19840,13 +19879,22 @@ async function startMirror({ dataDir, env }, processKey2, signal) {
       settingsFailure = failure;
     }
   });
+  const efforts = /* @__PURE__ */ new Map();
+  const previousEffort = async (claudeSessionId) => {
+    if (!efforts.has(claudeSessionId)) {
+      const session = await readCurrentSession(dataDir, processKey2);
+      if (session?.claudeSessionId !== claudeSessionId) return null;
+      efforts.set(claudeSessionId, await lastEffort(session, env).catch(() => null));
+    }
+    return efforts.get(claudeSessionId) ?? null;
+  };
   const socket = await startLiveSocket({
     dataDir,
     processKey: processKey2,
     isRemote: () => isRemote(dataDir, processKey2),
     pendingRename: () => rename5,
     post: (body) => post("/hook/live", body),
-    settings: settings.report,
+    settings: async (claudeSessionId, now, configured) => settings.report(claudeSessionId, now, now.effort ? null : await previousEffort(claudeSessionId) ?? configured),
     nextCommand: commands.next,
     takeMessages: () => (commands.modSubmits(), commands.takeMessages()),
     refused: commands.refused,
@@ -20290,6 +20338,7 @@ async function localStart(deps, input, claudeSessionId) {
     await writeCurrentSession(deps.dataDir, key, { claudeSessionId, transcriptPath: input.transcript_path, mirrorTools });
   }
   await sweepRunFiles(deps.dataDir, key).catch((error2) => logFailure(deps.dataDir, `session-start run ${failureOf(error2)}`));
+  await takeWake(deps.dataDir, key, claudeSessionId).catch((error2) => logFailure(deps.dataDir, `session-start wake ${failureOf(error2)}`));
   if (deps.env.CLAUDE_PLUGIN_OPTION_REMOTE_DEFAULT === "true" && await remoteMark(deps.dataDir, key) === null) await setRemote(deps.dataDir, key, true);
   if (!await isRemote(deps.dataDir, key)) return null;
   await restartRemoteSince(deps.dataDir, key).catch((error2) => logFailure(deps.dataDir, `session-start since ${failureOf(error2)}`));
@@ -20332,8 +20381,68 @@ async function sessionStart(deps, input, claudeSessionId) {
   }
 }
 
+// src/companion/waker.ts
+import { execFile as execFile2 } from "node:child_process";
+import { homedir as homedir4 } from "node:os";
+import { isAbsolute as isAbsolute4, join as join12 } from "node:path";
+import { promisify as promisify2 } from "node:util";
+var HOLD_MS = 25e3;
+var RETRY_WAKE_MS = 6e4;
+var MAX_TRIES = 3;
+var JOB_ID = /^[a-f0-9]{8}$/;
+var runClaude = (env) => async (args) => (await promisify2(execFile2)(env.LANDINEM_CLAUDE_BIN || "claude", args, { env, timeout: 6e4, maxBuffer: 16 * 1024 * 1024 })).stdout;
+async function sleepingSessions({ dataDir, env, home, claude = runClaude(env) }) {
+  const listed = JSON.parse(await claude(["agents", "--json", "--all"]));
+  const running = new Set(listed.filter((s) => s.pid != null).map((s) => s.sessionId));
+  const configDir2 = env.CLAUDE_CONFIG_DIR && isAbsolute4(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : join12(home ?? homedir4(), ".claude");
+  const found = /* @__PURE__ */ new Map();
+  for (const { id, kind, pid, sessionId } of listed) {
+    if (kind !== "background" || pid != null || typeof id !== "string" || !JOB_ID.test(id)) continue;
+    const resumed = (await readJson(join12(configDir2, "jobs", id, "state.json")))?.resumeSessionId;
+    const current = typeof resumed === "string" ? resumed : sessionId;
+    if (typeof current !== "string" || !SESSION_ID.test(current) || running.has(current)) continue;
+    const pointer = await readPointer(current, home);
+    if (pointer?.dataDir === dataDir && await isRemote(dataDir, pointer.processKey)) found.set(current, id);
+  }
+  return found;
+}
+async function runWaker(options) {
+  const { dataDir, env, signal, claude = runClaude(env), holdMs = HOLD_MS, pauseMs = 5e3 } = options;
+  const tried = /* @__PURE__ */ new Map();
+  let wait = pauseMs;
+  let lastFailure = "";
+  while (!signal?.aborted) {
+    try {
+      const sessions = await sleepingSessions(options);
+      const url = await hookUrlOf(dataDir, env);
+      const api = createApiClient(url, { headers: { "X-Landinem-Push-Key": await pushKeyFor(dataDir, url) }, timeoutMs: holdMs + 15e3 });
+      const { wake } = await api.post("/hook/wakeable", { sessions: [...sessions.keys()].slice(0, 200), waitMs: holdMs });
+      for (const { claudeSessionId, after } of wake) {
+        const last = tried.get(claudeSessionId);
+        const tries = last?.after === after ? last.tries : 0;
+        if (tries >= MAX_TRIES || tries > 0 && Date.now() - last.at < RETRY_WAKE_MS) continue;
+        const id = (await sleepingSessions(options)).get(claudeSessionId);
+        if (!id) continue;
+        tried.set(claudeSessionId, { after, tries: tries + 1, at: Date.now() });
+        await leaveWake(dataDir, claudeSessionId, after);
+        await claude(["respawn", id]);
+        await logFailure(dataDir, `waker despierta ${id}`);
+      }
+      wait = pauseMs;
+      lastFailure = "";
+      if (sessions.size === 0 || wake.length > 0) await sleep(pauseMs, signal);
+    } catch (error2) {
+      const failure = failureOf(error2);
+      if (failure !== lastFailure) await logFailure(dataDir, `waker ${failure}`);
+      lastFailure = failure;
+      await sleep(wait, signal);
+      wait = Math.min(wait * 2, 6e4);
+    }
+  }
+}
+
 // src/companion/bin.ts
-var USAGE = `Uso: landinem-companion headers [<dir>] | hook ${HOOK_EVENTS.join("|")} [--url <url>] | monitor [<dir>] | channel [<dir>] | remote on|off|status --session <id>
+var USAGE = `Uso: landinem-companion headers [<dir>] | hook ${HOOK_EVENTS.join("|")} [--url <url>] | monitor [<dir>] | channel [<dir>] | waker [<dir>] | remote on|off|status --session <id>
 `;
 async function readStdin() {
   if (process.stdin.isTTY) return "";
@@ -20395,6 +20504,16 @@ async function main() {
     for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => stop.abort());
     process.stdin.once("end", () => stop.abort());
     await runChannel({ dataDir, env, transport: new StdioServerTransport(), signal: stop.signal });
+    return;
+  }
+  if (sub === "waker") {
+    const dataDir = dataDirOf(env, arg);
+    if (!dataDir) {
+      process.stderr.write(`${DATA_DIR_NOTICE}
+`);
+      return;
+    }
+    await runWaker({ dataDir, env });
     return;
   }
   if (sub === "remote" && (arg === "on" || arg === "off" || arg === "status") && values.session) {
