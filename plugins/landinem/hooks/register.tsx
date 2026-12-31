@@ -6,16 +6,22 @@
  *
  * Con el monitor conectado (`liveSocket` en el estado) habla además con él por su socket local: le manda lo que hace el
  * turno principal (pensando, tool, texto según sale) y recoge el nombre que la persona le puso a la sesión en la web.
+ *
+ * El modelo y el esfuerzo elegidos en la web se ponen en cada petición del turno principal (`turn.step`), nunca con
+ * `/model` ni `/effort`: esos comandos los guardan además como los de por defecto de todas las sesiones de la persona.
  */
 
 import { atom, read, update } from "claude-code";
 import type { EngineInterface, Register } from "claude-code";
 
-import type { LandinemStatus } from "../types";
+import type { LandinemEffort, LandinemOverride, LandinemStatus } from "../types";
 
 type Action = "on" | "off" | "status";
 
 const status = atom({ plugin: "landinem", key: "status" } as const, null);
+
+const NO_OVERRIDE: LandinemOverride = { model: null, effort: null };
+const override = atom({ plugin: "landinem", key: "override" } as const, NO_OVERRIDE);
 
 const UNAVAILABLE: LandinemStatus = { mode: "local", connected: false, title: null, reason: "unavailable" };
 
@@ -36,6 +42,7 @@ const TEXTS = {
     bandLocal: " local",
     bandRemote: " remoto",
     bandConnecting: " remoto, conectando",
+    chosen: "elegido en la web:",
     toLocal: "Pasar a local",
     toRemote: "Activar remoto",
   },
@@ -54,6 +61,7 @@ const TEXTS = {
     bandLocal: " local",
     bandRemote: " remote",
     bandConnecting: " remote, connecting",
+    chosen: "chosen on the web:",
     toLocal: "Switch to local",
     toRemote: "Go remote",
   },
@@ -137,6 +145,47 @@ let livePending: { socket: string; live: Live } | undefined;
 /** El último nombre de la web que se intentó poner, para no repetirlo si Claude Code no lo acepta. */
 let renamed: string | undefined;
 let connecting = 0;
+/** El esfuerzo de la terminal: solo se sabe al empezar un paso del turno. */
+let terminalEffort: LandinemEffort | null = null;
+
+const EFFORTS: readonly unknown[] = ["low", "medium", "high", "xhigh", "max"] satisfies LandinemEffort[];
+const effortOf = (value: unknown): LandinemEffort | null => (EFFORTS.includes(value) ? (value as LandinemEffort) : null);
+/** Lo único que la web puede pedir, comprobado también aquí. */
+const MODEL_ID = /^claude-(?:opus|fable|sonnet|haiku)(?:-\d{1,2}){1,2}$/;
+
+/** Lo elegido que sigue valiendo: hasta que la persona cambia ese mismo ajuste en la terminal. Sin base conocida, la toma. */
+const stillValid = <T, B extends string | null>(chosen: { value: T; base: B } | null, base: B): { value: T; base: B } | null =>
+  chosen && (chosen.base === null || base === null || chosen.base === base) ? { value: chosen.value, base: chosen.base ?? base } : null;
+
+/** El modelo de la terminal; el sufijo de la ventana larga (`[1m]`) no es parte del id. */
+const terminalModel = async ($: EngineInterface) => (await $.session.model()).replace(/\[\w+\]$/, "");
+
+async function setOverride($: EngineInterface, next: LandinemOverride): Promise<void> {
+  if (JSON.stringify(await read($, override)) !== JSON.stringify(next)) await update($, override, () => next);
+}
+
+/** Cuenta al monitor con qué trabaja la sesión y recoge lo elegido en la web. */
+async function syncSettings($: EngineInterface, socket: string): Promise<void> {
+  const model = await terminalModel($);
+  const chosen = await read($, override);
+  const now: LandinemOverride = { model: stillValid(chosen.model, model), effort: stillValid(chosen.effort, terminalEffort) };
+  const res = await $.http.fetch("http://landinem/settings", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      claudeSessionId: await $.session.id(),
+      model: now.model?.value ?? model,
+      effort: now.effort?.value ?? terminalEffort,
+      contextPercent: (await $.session.usage()).context.percent ?? null,
+    }),
+    socketPath: socket,
+  });
+  const pending = res.ok ? (JSON.parse(res.text) as { model?: unknown; effort?: unknown } | null) : null;
+  if (typeof pending?.model === "string" && MODEL_ID.test(pending.model)) now.model = pending.model === model ? null : { value: pending.model, base: model };
+  const effort = effortOf(pending?.effort);
+  if (effort) now.effort = effort === terminalEffort ? null : { value: effort, base: terminalEffort };
+  await setOverride($, now);
+}
 
 /** Lo que hace el turno, con su línea de estado en `now`. */
 const liveNow = (t: NonNullable<typeof turn>, now: number): Live => ({
@@ -174,7 +223,7 @@ function sendLive($: EngineInterface, socket: string, live: Live): void {
   })();
 }
 
-/** Cada 3 s con el monitor conectado: el nombre que la sesión recibió en la web, y lo último en vivo si lleva un minuto igual. */
+/** Cada 3 s con el monitor conectado: el modelo y el esfuerzo, el nombre que la sesión recibió en la web, y lo último en vivo si lleva un minuto igual. */
 async function tick($: EngineInterface): Promise<void> {
   const s = await read($, status);
   const socket = s?.liveSocket;
@@ -189,6 +238,7 @@ async function tick($: EngineInterface): Promise<void> {
     turn.sentAt = now;
     sendLive($, socket, liveNow(turn, now));
   }
+  await syncSettings($, socket).catch(() => {});
   const res = await $.http.fetch("http://landinem/rename", { socketPath: socket });
   const pending = res.ok ? (JSON.parse(res.text) as { claudeSessionId?: unknown; title?: unknown } | null) : null;
   if (typeof pending?.title !== "string") {
@@ -285,7 +335,18 @@ export const register: Register = (on) => {
   }).catch(($, e, next) => next(e));
 
   // Lo que hace el turno principal, al empezar cada paso, al cambiar de fase y como mucho cada 300 ms; sin esperar al envío.
-  on("turn.step", async function* ($, e, next) {
+  on("turn.step", async function* ($, input, next) {
+    let e = input;
+    // Los subagentes siguen con el suyo; en local, la web no pinta nada.
+    if (!e.agentId) {
+      terminalEffort = effortOf(e.effort);
+      if ((await read($, status))?.mode === "remote") {
+        const chosen = await read($, override);
+        const model = chosen.model && stillValid(chosen.model, await terminalModel($));
+        const level = stillValid(chosen.effort, terminalEffort);
+        e = { ...e, ...(model ? { model: model.value } : {}), ...(level ? { effort: level.value } : {}) };
+      }
+    }
     const own = turn;
     const socket = own && own.id === e.turnId && !e.agentId ? (await read($, status))?.liveSocket : undefined;
     if (!own || !socket) return yield* next(e);
@@ -374,6 +435,8 @@ export const register: Register = (on) => {
       );
     const remote = s.mode === "remote";
     const live = remote && s.connected;
+    const { model, effort } = await read($, override);
+    const chosen = [model?.value, effort?.value].filter(Boolean).join(", ");
     const label = !remote ? t.bandLocal : s.connected ? t.bandRemote : t.bandConnecting;
     return (
       <Box>
@@ -382,6 +445,7 @@ export const register: Register = (on) => {
           {live ? <Text color="success">●</Text> : <Text dimColor>{remote ? "◐" : "○"}</Text>}
           <Text dimColor>{label}</Text>
           {live && s.title ? `  ${s.title}` : ""}{" "}
+          {remote && chosen ? <Text dimColor> {t.chosen} {chosen} </Text> : ""}
         </Text>
         <Button key="landinem-modo" label={remote ? t.toLocal : t.toRemote} onPress={async () => companion($, await toggle($))} />
       </Box>

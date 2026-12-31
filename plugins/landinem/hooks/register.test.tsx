@@ -291,13 +291,26 @@ for (const failure of ["deny", "garbage"] as const) {
 const SOCKET = "/datos/run/x.sock";
 
 /** Una sesión en remoto con el monitor conectado, cuyo turno emite `chunks`; `sent` son los estados en vivo que recibe el socket. */
-async function liveSession($: Engine, on: On, chunks: unknown[], rename: () => unknown = () => null) {
+async function liveSession($: Engine, on: On, chunks: unknown[], rename: () => unknown = () => null, pending: () => unknown = () => ({ model: null, effort: null })) {
   const sent: Array<{ claudeSessionId: string; live: { phase: string; tool: string | null; thinking: string; text: string; word?: string; elapsedMs?: number; tokens?: number } }> = [];
   const renamed: string[] = [];
-  const e = engine(on, () => ({ mode: "remote", connected: true, title: "t", liveSocket: SOCKET }));
+  /** Lo que cuenta el mod en cada latido, y el modelo y el esfuerzo de cada petición. */
+  const told: Array<Record<string, unknown>> = [];
+  const steps: Array<{ model: string; effort: unknown }> = [];
+  const terminal = { model: "claude-opus-5-6[1m]", mode: "remote" as "remote" | "local" };
+  const e = engine(on, (action) => {
+    if (action === "off") terminal.mode = "local";
+    return { mode: terminal.mode, connected: terminal.mode === "remote", title: "t", ...(terminal.mode === "remote" ? { liveSocket: SOCKET } : {}) };
+  });
+  on("session.model", () => ({ value: terminal.model }));
+  on("session.usage", () => ({ value: { startedAt: 0, context: { percent: 41 }, rateLimits: [] } }) as never);
   on("http.fetch", (_, r) => {
     expect(r.init?.socketPath).toBe(SOCKET);
     if (r.url.endsWith("/rename")) return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(rename()) } };
+    if (r.url.endsWith("/settings")) {
+      told.push(JSON.parse(String(r.init?.body ?? "")));
+      return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(pending()) } };
+    }
     sent.push(JSON.parse(String(r.init?.body ?? "")));
     return { value: { status: 204, ok: true, headers: {}, text: "" } };
   });
@@ -308,11 +321,12 @@ async function liveSession($: Engine, on: On, chunks: unknown[], rename: () => u
   on("turn.start", (_, t) => ({ turnId: t.turnId }) as never);
   on("turn.complete", (_, t) => ({ text: t.answer }));
   on("turn.step", async function* (_, t) {
+    steps.push({ model: t.model, effort: t.effort });
     for (const c of chunks) yield c as never;
     return { turnId: t.turnId, index: t.index, answer: "", toolUses: [], stopReason: "end_turn", usage: null } as never;
   });
   await start($);
-  return { ...e, sent, renamed };
+  return { ...e, sent, renamed, told, steps, terminal };
 }
 
 test("en remoto, el turno principal sale en vivo por el socket: pensando, texto, tool y al final nada", async ($, on) => {
@@ -363,4 +377,79 @@ test("el nombre puesto en la web se aplica una vez con /rename, y solo a su sesi
   await t.clock.advance(3_000);
   await t.clock.advance(3_000);
   expect(t.renamed).toEqual(["Informe de ventas"]);
+});
+
+/** Un turno de un paso con el modelo y el esfuerzo de la terminal. */
+const step = async ($: Engine, turnId: string, effort: string | undefined = "medium", agentId?: string) => {
+  await $.turn.start({ turnId, text: "hola", agentId } as never);
+  for await (const _ of $.turn.step({ turnId, index: 0, model: "claude-opus-5-6", effort, messageCount: 1, agentId } as never));
+};
+
+test("cuenta el modelo, el esfuerzo y el contexto; el esfuerzo, desde el primer turno", async ($, on) => {
+  const t = await liveSession($, on, []);
+  await t.clock.advance(3_000);
+  expect(t.told).toEqual([{ claudeSessionId: SESSION, model: "claude-opus-5-6", effort: null, contextPercent: 41 }]);
+  await step($, "t1", "high");
+  await t.clock.advance(3_000);
+  expect(t.told.at(-1)).toMatchObject({ model: "claude-opus-5-6", effort: "high" });
+});
+
+test("lo elegido en la web va en las peticiones del turno principal, sin comandos ni tocar a los subagentes", async ($, on) => {
+  let pending: unknown = { model: "claude-sonnet-5-6", effort: "high" };
+  const t = await liveSession($, on, [], undefined, () => pending);
+  await step($, "t1");
+  await t.clock.advance(3_000);
+  pending = { model: null, effort: null };
+  await step($, "t2");
+  await step($, "s1", "low", "a1");
+  expect(t.steps).toEqual([
+    { model: "claude-opus-5-6", effort: "medium" },
+    { model: "claude-sonnet-5-6", effort: "high" },
+    { model: "claude-opus-5-6", effort: "low" },
+  ]);
+  await t.clock.advance(3_000);
+  expect(t.told.at(-1)).toMatchObject({ model: "claude-sonnet-5-6", effort: "high" });
+  const ui = await $.ui.mount({ ...BAND, surface: "terminal" });
+  expect(await ui.find({ type: "Text", text: /elegido en la web: claude-sonnet-5-6, high/ })).toBeDefined();
+  await ui.unmount();
+});
+
+test("cambiarlo en la terminal manda sobre lo elegido en la web, cada ajuste por su lado", async ($, on) => {
+  let pending: unknown = { model: "claude-sonnet-5-6", effort: "high" };
+  const t = await liveSession($, on, [], undefined, () => pending);
+  await step($, "t1");
+  await t.clock.advance(3_000);
+  pending = null;
+  // Vale desde la primera petición, sin esperar al siguiente latido.
+  t.terminal.model = "claude-haiku-5-5";
+  await step($, "t2");
+  expect(t.steps.at(-1)).toEqual({ model: "claude-opus-5-6", effort: "high" });
+  await step($, "t3", "low");
+  expect(t.steps.at(-1)).toEqual({ model: "claude-opus-5-6", effort: "low" });
+  await t.clock.advance(3_000);
+  expect(t.told.at(-1)).toMatchObject({ model: "claude-haiku-5-5", effort: "low" });
+});
+
+test("volver a elegir en la web lo de la terminal quita el cambio, y en local no se aplica", async ($, on) => {
+  let pending: unknown = { model: "claude-sonnet-5-6", effort: null };
+  const t = await liveSession($, on, [], undefined, () => pending);
+  await t.clock.advance(3_000);
+  await landinem($, "off");
+  await step($, "t1");
+  expect(t.steps.at(-1)).toMatchObject({ model: "claude-opus-5-6" });
+  t.terminal.mode = "remote";
+  await landinem($, "on");
+  await step($, "t2");
+  expect(t.steps.at(-1)).toMatchObject({ model: "claude-sonnet-5-6" });
+  pending = { model: "claude-opus-5-6", effort: null };
+  await t.clock.advance(3_000);
+  await step($, "t3");
+  expect(t.steps.at(-1)).toMatchObject({ model: "claude-opus-5-6" });
+});
+
+test("nada que no sea un id de Claude o un nivel conocido llega a la petición", async ($, on) => {
+  const t = await liveSession($, on, [], undefined, () => ({ model: "claude-opus-5-6\n/permissions", effort: "bypassPermissions" }));
+  await t.clock.advance(3_000);
+  await step($, "t1");
+  expect(t.steps).toEqual([{ model: "claude-opus-5-6", effort: "medium" }]);
 });

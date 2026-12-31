@@ -18838,6 +18838,62 @@ async function runRemote(action, { claudeSessionId, env, home }) {
   }
 }
 
+// src/companion/session-settings.ts
+var EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+var MODEL_ID = /^claude-(?:opus|fable|sonnet|haiku)(?:-\d{1,2}){1,2}$/;
+var MODEL_TEXT = /^[A-Za-z0-9._:/@-]{1,100}$/;
+var RETRY_MS = 3e3;
+var MAX_RETRY_MS = 6e4;
+var effortOf = (value) => EFFORTS.find((e) => e === value) ?? null;
+var modelOf = (value, shape) => typeof value === "string" && shape.test(value) ? value : null;
+function settingsOf(raw) {
+  const percent = raw.contextPercent;
+  return {
+    model: modelOf(raw.model, MODEL_TEXT),
+    effort: effortOf(raw.effort),
+    contextPercent: typeof percent === "number" && Number.isFinite(percent) ? Math.min(100, Math.max(0, Math.round(percent))) : null
+  };
+}
+var pendingOf = (raw) => ({
+  model: modelOf(raw?.model, MODEL_ID),
+  effort: effortOf(raw?.effort)
+});
+function createSettingsSync(deps) {
+  let sent = "";
+  let pending = { model: null, effort: null };
+  let busy = false;
+  let retryAt = 0;
+  let wait = 0;
+  return {
+    ask: () => {
+      sent = "";
+      retryAt = 0;
+    },
+    report: async (claudeSessionId, settings) => {
+      const body = { claudeSessionId, ...settings };
+      const key = JSON.stringify(body);
+      if (key !== sent && !busy && Date.now() >= retryAt) {
+        busy = true;
+        sent = key;
+        try {
+          pending = pendingOf((await deps.post(body)).pending);
+          wait = 0;
+        } catch (error2) {
+          sent = "";
+          wait = Math.min(Math.max(wait * 2, RETRY_MS), MAX_RETRY_MS);
+          retryAt = Date.now() + wait;
+          deps.onFailure(error2);
+        } finally {
+          busy = false;
+        }
+      }
+      if (pending.model === settings.model) pending = { ...pending, model: null };
+      if (pending.effort === settings.effort) pending = { ...pending, effort: null };
+      return pending;
+    }
+  };
+}
+
 // src/companion/live-socket.ts
 var MAX_BODY_BYTES = 128 * 1024;
 async function readBody(req) {
@@ -18876,13 +18932,16 @@ async function startLiveSocket(deps) {
   const reply = (res, status, body) => body === void 0 ? res.writeHead(status).end() : res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   async function handle(req, res) {
     const route = `${req.method} ${req.url}`;
-    if (route !== "POST /live" && route !== "GET /rename") return void (req.resume(), reply(res, 404));
+    if (route !== "POST /live" && route !== "GET /rename" && route !== "POST /settings") return void (req.resume(), reply(res, 404));
     if (!await deps.isRemote()) return void (req.resume(), reply(res, 409));
     if (route === "GET /rename") return void reply(res, 200, deps.pendingRename());
     const raw = await readBody(req);
     if (raw === null) return void reply(res, 413);
-    const { claudeSessionId, live } = JSON.parse(raw) ?? {};
-    if (typeof claudeSessionId !== "string" || !SESSION_ID.test(claudeSessionId) || live === void 0) return void reply(res, 400);
+    const body = JSON.parse(raw) ?? {};
+    const { claudeSessionId, live } = body;
+    if (typeof claudeSessionId !== "string" || !SESSION_ID.test(claudeSessionId)) return void reply(res, 400);
+    if (route === "POST /settings") return void reply(res, 200, await deps.settings(claudeSessionId, settingsOf(body)));
+    if (live === void 0) return void reply(res, 400);
     pending.set(claudeSessionId, { claudeSessionId, live });
     reply(res, 204);
     void flush();
@@ -19581,7 +19640,7 @@ async function runMonitor(options) {
   }, options.parentCheckMs ?? 1e4);
   const mirror = options.client ? null : await startMirror(options, key, life.signal);
   try {
-    await follow({ ...options, signal: life.signal, onRenamed: mirror?.ask }, key);
+    await follow({ ...options, signal: life.signal, onRenamed: mirror?.ask, onSettings: mirror?.askSettings }, key);
   } finally {
     end();
     await mirror?.close();
@@ -19599,21 +19658,33 @@ async function startMirror({ dataDir, env }, processKey2, signal) {
     signal,
     onRename: (claudeSessionId, title) => void (rename4 = title === null ? null : { claudeSessionId, title })
   });
+  const post = async (path, body) => {
+    const url = await hookUrlOf(dataDir, env);
+    const api = createApiClient(url, { headers: { "X-Landinem-Push-Key": await pushKeyFor(dataDir, url) }, timeoutMs: 5e3 });
+    return api.post(path, { processKey: processKey2, ...body });
+  };
+  let settingsFailure = "";
+  const settings = createSettingsSync({
+    post: (body) => post("/hook/settings", body),
+    onFailure: (error2) => {
+      const failure = failureOf(error2);
+      if (failure !== settingsFailure) void logFailure(dataDir, `settings ${failure}`);
+      settingsFailure = failure;
+    }
+  });
   const socket = await startLiveSocket({
     dataDir,
     processKey: processKey2,
     isRemote: () => isRemote(dataDir, processKey2),
     pendingRename: () => rename4,
-    post: async (body) => {
-      const url = await hookUrlOf(dataDir, env);
-      const api = createApiClient(url, { headers: { "X-Landinem-Push-Key": await pushKeyFor(dataDir, url) }, timeoutMs: 5e3 });
-      await api.post("/hook/live", { processKey: processKey2, ...body });
-    }
+    post: (body) => post("/hook/live", body),
+    settings: settings.report
     // Sin socket no hay texto en vivo (una ruta demasiado larga, por ejemplo); lo demás sigue.
   }).catch((error2) => logFailure(dataDir, `live socket ${failureOf(error2)}`));
   const renew = setInterval(() => void renewRunFiles(dataDir, processKey2), RENEW_MS);
   return {
     ask: transcript.ask,
+    askSettings: settings.ask,
     close: async () => {
       clearInterval(renew);
       await transcript.done;
@@ -19778,6 +19849,7 @@ ${line}` : line);
             await logFailure(dataDir, `monitor evento ${seq} no es JSON`);
           }
           if (event?.type === "session.renamed") options.onRenamed?.();
+          if (event?.type === "session.settings") options.onSettings?.();
           if (event && onEvent) await onEvent(event);
           const line = event && !onEvent && eventLine(event);
           if (line && ownerMessage(event) && (await channel()).delivers) held.set(seq, { line, at: Date.now() });

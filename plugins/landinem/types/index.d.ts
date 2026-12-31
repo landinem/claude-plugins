@@ -12,8 +12,16 @@ export type LandinemStatus = {
   declaration?: string;
 };
 
+export type LandinemEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
+/** Lo elegido en la web para esta sesión, con lo que usaba la terminal al elegirlo: si la persona lo cambia allí, deja de valer. */
+export type LandinemOverride = {
+  model: { value: string; base: string } | null;
+  effort: { value: LandinemEffort; base: LandinemEffort | null } | null;
+};
+
 declare module "claude-code" {
   interface PluginState {
-    landinem: { status: LandinemStatus | null };
+    landinem: { status: LandinemStatus | null; override: LandinemOverride };
   }
 }
