@@ -19199,7 +19199,7 @@ import { open as open2, rm as rm6, stat as stat6, utimes as utimes2 } from "node
 import { join as join9 } from "node:path";
 
 // src/companion/transcript.ts
-import { realpath } from "node:fs/promises";
+import { readdir as readdir4, realpath } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
 import { basename as basename2, isAbsolute as isAbsolute3, join as join8, sep } from "node:path";
 
@@ -19306,13 +19306,20 @@ var WorkTracker = class {
 var TEXT_MAX = 2e4;
 var TOOL_TEXT_MAX = 2e3;
 var LABEL_MAX = 160;
+async function findIn(root, name) {
+  for (const project of await readdir4(root).catch(() => [])) {
+    const real = await realpath(join8(root, project, name)).catch(() => null);
+    if (real) return real;
+  }
+  return null;
+}
 async function transcriptOf(path, sessionId, env, home) {
   const name = `${sessionId}.jsonl`;
   if (!isAbsolute3(path) || basename2(path) !== name) return null;
   const configDir2 = env.CLAUDE_CONFIG_DIR && isAbsolute3(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : join8(home ?? homedir3(), ".claude");
   const config2 = await realpath(configDir2).catch(() => null);
   const root = await realpath(join8(configDir2, "projects")).catch(() => null);
-  const real = await realpath(path).catch(() => null);
+  const real = await realpath(path).catch(() => null) ?? (root && await findIn(root, name));
   return config2 && root === join8(config2, "projects") && real && real.startsWith(root + sep) && basename2(real) === name ? real : null;
 }
 var SECRETS = [
