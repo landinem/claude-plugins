@@ -12611,7 +12611,7 @@ var StdioServerTransport = class {
 };
 
 // src/companion/channel.ts
-import { rm as rm8 } from "node:fs/promises";
+import { rm as rm9 } from "node:fs/promises";
 
 // ../../node_modules/.pnpm/zod@3.25.76/node_modules/zod/v3/external.js
 var external_exports = {};
@@ -18692,6 +18692,7 @@ import { join as join5 } from "node:path";
 var MOD_ALIVE_MS = 1e4;
 var MOD_PICK_TIMEOUT_MS = 1e4;
 var MOD_FIRST_PICK_MS = 2e4;
+var STOP_MAX_AGE_MS = 1e4;
 var REMEMBERED_MAX = 100;
 var NAME = /^[\p{L}\p{N}_:.-]{1,120}$/u;
 var TYPED = /^\/([^\s/]+)(?:\s([\s\S]*))?$/;
@@ -18720,7 +18721,18 @@ function createCommandQueue(firstPickMs = MOD_FIRST_PICK_MS) {
   const taken = /* @__PURE__ */ new Map();
   let submitsAt = null;
   let gaveUp = firstPickMs === 0;
+  let stopAt = null;
   return {
+    /** La persona quiere parar el turno en marcha. */
+    stop() {
+      stopAt = Date.now();
+    },
+    /** ¿Hay que pararlo? Sale una vez. */
+    takeStop() {
+      const asked2 = stopAt !== null && Date.now() - stopAt <= STOP_MAX_AGE_MS;
+      stopAt = null;
+      return asked2;
+    },
     /** El mod ha sondeado y sabe enviar prompts. */
     modSubmits() {
       submitsAt = Date.now();
@@ -18777,8 +18789,8 @@ function createCommandQueue(firstPickMs = MOD_FIRST_PICK_MS) {
 }
 
 // src/companion/monitor.ts
-import { rm as rm7 } from "node:fs/promises";
-import { join as join10 } from "node:path";
+import { rm as rm8 } from "node:fs/promises";
+import { join as join11 } from "node:path";
 
 // src/events.ts
 async function* frames(body) {
@@ -19021,7 +19033,9 @@ function settingsOf(raw) {
     contextPercent: percentOf(raw.contextPercent),
     weekPercent: percentOf(raw.weekPercent),
     weekResetsAt: instantOf(raw.weekResetsAt),
-    attachments: true
+    attachments: true,
+    stop: true,
+    nextRunAt: instantOf(raw.nextRunAt)
   };
 }
 var pendingOf = (raw) => ({
@@ -19105,7 +19119,7 @@ async function startLiveSocket(deps) {
     if (route !== "POST /live" && route !== "GET /rename" && route !== "GET /pending" && route !== "POST /settings" && route !== "POST /commands" && route !== "POST /refused") return void (req.resume(), reply(res, 404));
     if (!await deps.isRemote()) return void (req.resume(), reply(res, 409));
     if (route === "GET /rename") return void reply(res, 200, deps.pendingRename());
-    if (route === "GET /pending") return void reply(res, 200, { command: deps.nextCommand(), messages: deps.takeMessages() });
+    if (route === "GET /pending") return void reply(res, 200, { stop: deps.takeStop(), command: deps.nextCommand(), messages: deps.takeMessages() });
     const raw = await readBody(req);
     if (raw === null) return void reply(res, 413);
     const body = JSON.parse(raw) ?? {};
@@ -19195,13 +19209,100 @@ async function processArgv(pid) {
 
 // src/companion/transcript-sync.ts
 import { constants } from "node:fs";
-import { open as open2, rm as rm6, stat as stat6, utimes as utimes2 } from "node:fs/promises";
-import { join as join9 } from "node:path";
+import { open as open2, rm as rm7, stat as stat7, utimes as utimes2 } from "node:fs/promises";
+import { join as join10 } from "node:path";
+
+// src/companion/media.ts
+import { execFile as execFile2 } from "node:child_process";
+import { createHash as createHash2 } from "node:crypto";
+import { readFile as readFile3, rm as rm6, stat as stat6 } from "node:fs/promises";
+import { basename as basename2, extname, join as join8 } from "node:path";
+import { promisify as promisify2 } from "node:util";
+var MAX_BYTES = 50 * 1024 * 1024;
+var MAX_AGE_MS3 = 24 * 60 * 60 * 1e3;
+var PER_MESSAGE = 10;
+var UPLOAD_TIMEOUT_MS = 12e4;
+var CONVERT_TIMEOUT_MS = 5 * 6e4;
+var ATTEMPTS = 3;
+var TO_CONVERT = /* @__PURE__ */ new Set([".webm", ".mkv"]);
+var MEDIA_PATH = /(?<![^\s("'`[*<])\/[^\s"'`()<>[\]*]+\.(?:png|jpe?g|gif|webp|mp4|mov|webm|mkv)(?![\w/])/gi;
+function imagesIn(content, uuid2, at, path) {
+  if (!Array.isArray(content)) return [];
+  return content.flatMap(
+    (b) => b?.type === "image" && b.source?.type === "base64" && typeof b.source.data === "string" ? [{ uuid: uuid2, at, name: path ? basename2(path).slice(-120) : "captura", base64: b.source.data }] : []
+  );
+}
+var filesIn = (text, uuid2, at) => [...new Set(text.match(MEDIA_PATH) ?? [])].slice(0, PER_MESSAGE).map((path) => ({ uuid: uuid2, at, name: basename2(path).slice(-120), path }));
+var MediaQueue = class {
+  constructor(options) {
+    this.options = options;
+  }
+  tail = Promise.resolve();
+  add(items) {
+    for (const item of items) {
+      if (Date.now() - Date.parse(item.at) < MAX_AGE_MS3) this.tail = this.tail.then(() => this.send(item));
+    }
+  }
+  /** Nunca lanza. */
+  async send(item) {
+    try {
+      const source = "base64" in item ? Buffer.from(item.base64, "base64") : await this.read(item.path);
+      if (!source) return;
+      const sha = createHash2("sha256").update(source).digest("hex");
+      const converts = "path" in item && TO_CONVERT.has(extname(item.path).toLowerCase());
+      if (!await this.options.allowed()) return;
+      const body = converts ? await this.toMp4(item.path, sha) : source;
+      if (body.length > MAX_BYTES) throw new Error("pasa de 50 MB");
+      await this.upload(body, { uuid: item.uuid, sha, name: converts ? `${basename2(item.name, extname(item.name))}.mp4` : item.name });
+    } catch (error2) {
+      await logFailure(this.options.dataDir, `captura ${failureOf(error2)}`);
+    }
+  }
+  /** `null` si la ruta que escribió Claude no es un fichero de este equipo. */
+  async read(path) {
+    const info = await stat6(path).catch(() => null);
+    if (!info?.isFile()) return null;
+    if (info.size > 4 * MAX_BYTES) throw new Error("pasa de 200 MB");
+    return readFile3(path);
+  }
+  async toMp4(path, sha) {
+    const dir = join8(this.options.dataDir, "media");
+    await ensureDir2(dir);
+    const out = join8(dir, `${sha}.mp4`);
+    try {
+      const video = ["-vf", "scale='trunc(min(1280,iw)/2)*2':-2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-pix_fmt", "yuv420p"];
+      await promisify2(execFile2)("ffmpeg", ["-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i", path, ...video, "-c:a", "aac", "-movflags", "+faststart", out], {
+        timeout: CONVERT_TIMEOUT_MS
+      });
+      return await readFile3(out);
+    } finally {
+      await rm6(out, { force: true });
+    }
+  }
+  async upload(body, query) {
+    const { dataDir, env, processKey: processKey2, claudeSessionId, allowed, retryMs = 5e3 } = this.options;
+    for (let attempt = 1; ; attempt++) {
+      if (!await allowed()) return;
+      const base = await hookUrlOf(dataDir, env);
+      const url = new URL("/api/v1/agents/external/hook/media", base);
+      for (const [key, value] of Object.entries({ processKey: processKey2, claudeSessionId, ...query })) url.searchParams.set(key, value);
+      const headers = { "X-Landinem-Push-Key": await pushKeyFor(dataDir, base), "Content-Type": "application/octet-stream" };
+      const status = await fetch(url, { method: "PUT", headers, body: new Uint8Array(body), signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS) }).then(
+        (res) => res.status,
+        () => 0
+      );
+      if (status === 200) return;
+      const passing = status === 0 || status === 429 || status >= 500;
+      if (!passing || attempt === ATTEMPTS) throw new Error(`HTTP ${status}`);
+      await sleep(retryMs * attempt);
+    }
+  }
+};
 
 // src/companion/transcript.ts
 import { readdir as readdir4, realpath } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
-import { basename as basename2, isAbsolute as isAbsolute3, join as join8, sep } from "node:path";
+import { basename as basename3, isAbsolute as isAbsolute3, join as join9, sep } from "node:path";
 
 // src/companion/work.ts
 var TASKS_MAX = 50;
@@ -19308,19 +19409,19 @@ var TOOL_TEXT_MAX = 2e3;
 var LABEL_MAX = 160;
 async function findIn(root, name) {
   for (const project of await readdir4(root).catch(() => [])) {
-    const real = await realpath(join8(root, project, name)).catch(() => null);
+    const real = await realpath(join9(root, project, name)).catch(() => null);
     if (real) return real;
   }
   return null;
 }
 async function transcriptOf(path, sessionId, env, home) {
   const name = `${sessionId}.jsonl`;
-  if (!isAbsolute3(path) || basename2(path) !== name) return null;
-  const configDir2 = env.CLAUDE_CONFIG_DIR && isAbsolute3(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : join8(home ?? homedir3(), ".claude");
+  if (!isAbsolute3(path) || basename3(path) !== name) return null;
+  const configDir2 = env.CLAUDE_CONFIG_DIR && isAbsolute3(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : join9(home ?? homedir3(), ".claude");
   const config2 = await realpath(configDir2).catch(() => null);
-  const root = await realpath(join8(configDir2, "projects")).catch(() => null);
+  const root = await realpath(join9(configDir2, "projects")).catch(() => null);
   const real = await realpath(path).catch(() => null) ?? (root && await findIn(root, name));
-  return config2 && root === join8(config2, "projects") && real && real.startsWith(root + sep) && basename2(real) === name ? real : null;
+  return config2 && root === join9(config2, "projects") && real && real.startsWith(root + sep) && basename3(real) === name ? real : null;
 }
 var SECRETS = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[oculto]"],
@@ -19415,6 +19516,8 @@ var TranscriptReader = class {
   }
   title = null;
   state;
+  /** Capturas y vídeos de lo leído hasta ahora; los recoge quien sube. */
+  media = [];
   asking = /* @__PURE__ */ new Set();
   skipped = /* @__PURE__ */ new Set();
   tracker;
@@ -19498,8 +19601,10 @@ var TranscriptReader = class {
       this.asking.delete(b.tool_use_id);
       this.state = this.asking.size ? "waiting" : "working";
       this.tracker.result(b.tool_use_id, b.is_error === true, e.toolUseResult, at, this.calls.get(b.tool_use_id));
+      const given = this.calls.get(b.tool_use_id)?.input.file_path;
       this.calls.delete(b.tool_use_id);
       if (this.skipped.delete(b.tool_use_id)) continue;
+      if (this.options.mirrorTools) this.media.push(...imagesIn(b.content, b.tool_use_id, at, typeof given === "string" ? given : void 0));
       const output = this.options.mirrorTools ? toolText(textOf(b.content)) : "";
       out.push({ uuid: b.tool_use_id, at, kind: "result", isError: b.is_error === true, ...output.trim() ? { output } : {} });
     }
@@ -19521,7 +19626,10 @@ var TranscriptReader = class {
       if (b?.type === "text" && typeof b.text === "string") {
         for (let i = 0; i < b.text.length; i += TEXT_MAX) {
           const text = b.text.slice(i, i + TEXT_MAX);
-          if (text.trim() !== "") out.push({ uuid: out.length ? `${uuid2}:${out.length}` : uuid2, at, kind: "answer", text });
+          if (text.trim() === "") continue;
+          const id = out.length ? `${uuid2}:${out.length}` : uuid2;
+          out.push({ uuid: id, at, kind: "answer", text });
+          if (this.options.mirrorTools) this.media.push(...filesIn(text, id, at));
         }
       } else if (b?.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string") {
         if (/^mcp__.*landinem/i.test(b.name) && Date.parse(at) >= this.options.remoteSince) {
@@ -19551,10 +19659,10 @@ var POLL_MS = 500;
 var NO_WORK = JSON.stringify({ tasks: [], background: [] });
 var TIMEOUT_MS = 2e4;
 var MAX_BACKOFF_MS = 3e4;
-var currentPath = (dataDir, processKey2) => join9(dataDir, "run", `session-${processKey2}.json`);
-var cursorPath2 = (dataDir, claudeSessionId) => join9(dataDir, "sync", `${claudeSessionId}.json`);
+var currentPath = (dataDir, processKey2) => join10(dataDir, "run", `session-${processKey2}.json`);
+var cursorPath2 = (dataDir, claudeSessionId) => join10(dataDir, "sync", `${claudeSessionId}.json`);
 async function writeCurrentSession(dataDir, processKey2, session) {
-  await ensureDir2(join9(dataDir, "run"));
+  await ensureDir2(join10(dataDir, "run"));
   await writeJson(currentPath(dataDir, processKey2), session, 384);
 }
 async function readCurrentSession(dataDir, processKey2) {
@@ -19567,7 +19675,7 @@ async function renewRunFiles(dataDir, processKey2) {
   await Promise.all([currentPath(dataDir, processKey2), liveSocketPath(dataDir, processKey2)].map((path) => utimes2(path, now, now).catch(() => {
   })));
 }
-var clearCurrentSession = (dataDir, processKey2) => rm6(currentPath(dataDir, processKey2), { force: true });
+var clearCurrentSession = (dataDir, processKey2) => rm7(currentPath(dataDir, processKey2), { force: true });
 var EFFORT_TAIL_BYTES = 2 * 1024 * 1024;
 async function lastEffort(session, env, home) {
   const path = await transcriptOf(session.transcriptPath, session.claudeSessionId, env, home);
@@ -19619,6 +19727,8 @@ var SessionSync = class {
   constructor(session, options) {
     this.session = session;
     this.options = options;
+    const { dataDir, processKey: processKey2, env } = options;
+    this.media = new MediaQueue({ dataDir, processKey: processKey2, env, claudeSessionId: session.claudeSessionId, allowed: async () => this.wantsMedia && await isRemote(dataDir, processKey2) });
   }
   reader = null;
   cursor = null;
@@ -19626,6 +19736,9 @@ var SessionSync = class {
   sentState;
   sentTitle;
   sentWork = "";
+  /** La persona quiere las capturas y los vídeos en su conversación; un Landinem anterior no lo dice y no las admite. */
+  wantsMedia = false;
+  media;
   /** Preguntar aunque no haya nada nuevo: al empezar y al cambiar el nombre en la web. */
   ask = true;
   /** `true` si queda más por subir. Lanza `ApiError` si Landinem no lo acepta. */
@@ -19638,7 +19751,7 @@ var SessionSync = class {
       const valid = typeof saved?.conversationId === "string" && Number.isInteger(saved.offset) && saved.offset >= 0;
       this.cursor = valid ? { offset: saved.offset, conversationId: saved.conversationId, ...typeof saved.title === "string" ? { title: saved.title } : {}, ...saved.work ? { work: saved.work } : {} } : { offset: 0, conversationId: "" };
     }
-    if (path && !this.ask && (await stat6(path)).size === this.cursor.offset) return false;
+    if (path && !this.ask && (await stat7(path)).size === this.cursor.offset) return false;
     if (!path && !this.ask) return false;
     this.reader ??= new TranscriptReader({
       mirrorTools: this.session.mirrorTools,
@@ -19708,6 +19821,7 @@ var SessionSync = class {
       this.cursor.work = reader.work;
       await this.save(file);
     } while (next < entries.length);
+    this.media.add(reader.media.splice(0));
     return more;
   }
   news(entries) {
@@ -19720,7 +19834,7 @@ var SessionSync = class {
     };
   }
   async save(file) {
-    await ensureDir2(join9(this.options.dataDir, "sync"));
+    await ensureDir2(join10(this.options.dataDir, "sync"));
     await writeJson(file, this.cursor, 384);
   }
   async post(api, target, entries, extra = {}) {
@@ -19738,6 +19852,7 @@ var SessionSync = class {
         });
         return send();
       });
+      this.wantsMedia = got.media === true;
       this.options.onRename?.(target.claudeSessionId, got.rename);
       return got;
     } catch (error2) {
@@ -19852,7 +19967,7 @@ async function runMonitor(options) {
   }, options.parentCheckMs ?? 1e4);
   const mirror = options.client ? null : await startMirror(options, key, life.signal);
   try {
-    await follow({ ...options, signal: life.signal, onRenamed: mirror?.ask, onSettings: mirror?.askSettings, onCommand: mirror?.runCommand, onMessage: mirror?.offerMessage }, key);
+    await follow({ ...options, signal: life.signal, onRenamed: mirror?.ask, onSettings: mirror?.askSettings, onStop: mirror?.stop, onCommand: mirror?.runCommand, onMessage: mirror?.offerMessage }, key);
   } finally {
     end();
     await mirror?.close();
@@ -19902,6 +20017,7 @@ async function startMirror({ dataDir, env, modFirstPickMs }, processKey2, signal
     pendingRename: () => rename5,
     post: (body) => post("/hook/live", body),
     settings: async (claudeSessionId, now, configured) => settings.report(claudeSessionId, now, now.effort ? null : await previousEffort(claudeSessionId) ?? configured),
+    takeStop: commands.takeStop,
     nextCommand: commands.next,
     takeMessages: () => (commands.modSubmits(), commands.takeMessages()),
     refused: commands.refused,
@@ -19915,6 +20031,7 @@ async function startMirror({ dataDir, env, modFirstPickMs }, processKey2, signal
   return {
     ask: transcript.ask,
     askSettings: settings.ask,
+    stop: commands.stop,
     runCommand: commands.add,
     offerMessage: commands.offer,
     close: async () => {
@@ -19930,16 +20047,16 @@ async function follow(options, key) {
   const beatFile = monitorBeatPath(dataDir, key);
   let beatAt = null;
   const writeBeat = async () => {
-    await ensureDir2(join10(dataDir, "run"));
+    await ensureDir2(join11(dataDir, "run"));
     beatAt = Date.now();
     await writeJson(beatFile, { at: beatAt }, 384);
   };
   const removeBeat = async () => {
-    if ((await readJson(beatFile))?.at === beatAt) await rm7(beatFile, { force: true });
+    if ((await readJson(beatFile))?.at === beatAt) await rm8(beatFile, { force: true });
   };
   const monitorBeat = (connected) => (connected ? writeBeat() : removeBeat()).catch(() => logFailure(dataDir, "monitor latido"));
   const onLink = options.onLink ?? (client ? void 0 : monitorBeat);
-  const cursorFile = join10(dataDir, "cursors", `${client ? `${client}-` : ""}${key}.json`);
+  const cursorFile = join11(dataDir, "cursors", `${client ? `${client}-` : ""}${key}.json`);
   let lastSeq = await readCursor(cursorFile);
   let written = lastSeq;
   const held = /* @__PURE__ */ new Map();
@@ -19950,7 +20067,7 @@ async function follow(options, key) {
   const revokedFile = revokedMarkPath(dataDir, key);
   const markRevoked = async () => {
     if (!revoked) {
-      await ensureDir2(join10(dataDir, "run")).then(() => writeJson(revokedFile, { at: Date.now() }, 384)).catch(() => logFailure(dataDir, "monitor revocado"));
+      await ensureDir2(join11(dataDir, "run")).then(() => writeJson(revokedFile, { at: Date.now() }, 384)).catch(() => logFailure(dataDir, "monitor revocado"));
       await write2(REVOKED_LINE);
     }
     revoked = true;
@@ -20043,7 +20160,7 @@ ${line}` : line);
       } else {
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
         revoked = false;
-        await rm7(revokedFile, { force: true }).catch(() => logFailure(dataDir, "monitor revocado"));
+        await rm8(revokedFile, { force: true }).catch(() => logFailure(dataDir, "monitor revocado"));
         linked = true;
         await onLink?.(true);
         for await (const frame of frames(res.body)) {
@@ -20083,6 +20200,7 @@ ${line}` : line);
           }
           if (event?.type === "session.renamed") options.onRenamed?.();
           if (event?.type === "session.settings") options.onSettings?.();
+          if (event?.type === "session.stop") options.onStop?.();
           if (event && onEvent) await onEvent(event);
           const command = event && options.onCommand && await commandIn(dataDir, key, event);
           const messageSeq = event?.payload?.seq;
@@ -20230,7 +20348,7 @@ async function runChannel(options) {
     });
   };
   await server.connect(transport);
-  const onLink = (connected) => (connected ? writeChannelBeat(dataDir, key) : rm8(channelBeatPath(dataDir, key), { force: true })).catch(
+  const onLink = (connected) => (connected ? writeChannelBeat(dataDir, key) : rm9(channelBeatPath(dataDir, key), { force: true })).catch(
     () => logFailure(dataDir, "channel latido")
   );
   const streaming = optedIn ? (
@@ -20244,20 +20362,20 @@ async function runChannel(options) {
   await closed;
   stop.abort();
   await streaming;
-  if (optedIn) await rm8(channelBeatPath(dataDir, key), { force: true });
+  if (optedIn) await rm9(channelBeatPath(dataDir, key), { force: true });
   await server.close().catch(() => {
   });
 }
 
 // src/companion/headers.ts
-import { join as join11 } from "node:path";
+import { join as join12 } from "node:path";
 async function companionHeaders({ dataDir, env }) {
   const mcpUrl = mcpUrlOf(env);
   const saved = await savedUrl(dataDir);
   if (mcpUrl && mcpUrl !== saved) await saveUrl(dataDir, mcpUrl, { overwrite: true }).catch(() => logFailure(dataDir, "headers config"));
   const url = mcpUrl || saved || DEFAULT_URL;
   const key = await processKey(env);
-  await ensureDir2(join11(dataDir, "run")).then(() => writeJson(headersBeatPath(dataDir, key), { at: Date.now() }, 384)).catch(() => logFailure(dataDir, "headers latido"));
+  await ensureDir2(join12(dataDir, "run")).then(() => writeJson(headersBeatPath(dataDir, key), { at: Date.now() }, 384)).catch(() => logFailure(dataDir, "headers latido"));
   return { "X-Landinem-Push-Key": await pushKeyFor(dataDir, url), "X-Landinem-Process": key };
 }
 
@@ -20389,23 +20507,23 @@ async function sessionStart(deps, input, claudeSessionId) {
 }
 
 // src/companion/waker.ts
-import { execFile as execFile2 } from "node:child_process";
+import { execFile as execFile3 } from "node:child_process";
 import { homedir as homedir4 } from "node:os";
-import { isAbsolute as isAbsolute4, join as join12 } from "node:path";
-import { promisify as promisify2 } from "node:util";
+import { isAbsolute as isAbsolute4, join as join13 } from "node:path";
+import { promisify as promisify3 } from "node:util";
 var HOLD_MS = 25e3;
 var RETRY_WAKE_MS = 6e4;
 var MAX_TRIES = 3;
 var JOB_ID = /^[a-f0-9]{8}$/;
-var runClaude = (env) => async (args) => (await promisify2(execFile2)(env.LANDINEM_CLAUDE_BIN || "claude", args, { env, timeout: 6e4, maxBuffer: 16 * 1024 * 1024 })).stdout;
+var runClaude = (env) => async (args) => (await promisify3(execFile3)(env.LANDINEM_CLAUDE_BIN || "claude", args, { env, timeout: 6e4, maxBuffer: 16 * 1024 * 1024 })).stdout;
 async function sleepingSessions({ dataDir, env, home, claude = runClaude(env) }) {
   const listed = JSON.parse(await claude(["agents", "--json", "--all"]));
   const running = new Set(listed.filter((s) => s.pid != null).map((s) => s.sessionId));
-  const configDir2 = env.CLAUDE_CONFIG_DIR && isAbsolute4(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : join12(home ?? homedir4(), ".claude");
+  const configDir2 = env.CLAUDE_CONFIG_DIR && isAbsolute4(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : join13(home ?? homedir4(), ".claude");
   const found = /* @__PURE__ */ new Map();
   for (const { id, kind, pid, sessionId } of listed) {
     if (kind !== "background" || pid != null || typeof id !== "string" || !JOB_ID.test(id)) continue;
-    const resumed = (await readJson(join12(configDir2, "jobs", id, "state.json")))?.resumeSessionId;
+    const resumed = (await readJson(join13(configDir2, "jobs", id, "state.json")))?.resumeSessionId;
     const current = typeof resumed === "string" ? resumed : sessionId;
     if (typeof current !== "string" || !SESSION_ID.test(current) || running.has(current)) continue;
     const pointer = await readPointer(current, home);

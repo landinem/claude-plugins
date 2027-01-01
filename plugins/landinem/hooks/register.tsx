@@ -118,6 +118,7 @@ const LIVE_REPEAT_MS = 60_000;
 const SOCKET_EVERY_MS = 3_000;
 /** Cada cuánto se miran los mensajes de la web: la persona no debe notar la espera. */
 const PENDING_EVERY_MS = 250;
+const STOP_CLOSE_MS = 100;
 /** Cuántas veces seguidas se busca el socket antes de dejarlo para el refresco de 30 s. */
 const CONNECTING_TICKS = 5;
 
@@ -140,6 +141,8 @@ let turn:
       chars: number;
     }
   | undefined;
+/** Los comandos del turno que la persona paró desde Landinem; `null` si no paró ninguno. */
+let stopped: { turnId: string; shells: string[] } | null = null;
 /** La palabra que la terminal pinta ahora en su línea de estado. */
 let word = "";
 const CHARS_PER_TOKEN = 4;
@@ -149,6 +152,9 @@ let livePending: { socket: string; live: Live } | undefined;
 /** El último nombre de la web que se intentó poner, para no repetirlo si Claude Code no lo acepta. */
 let renamed: string | undefined;
 let connecting = 0;
+/** Cuándo salta la próxima tarea programada; solo cambia en un turno, así que se vuelve a mirar al acabar cada uno. */
+let nextRunAt: string | null = null;
+let schedulesRead = false;
 /** El esfuerzo de la terminal: solo se sabe al empezar un paso del turno. */
 let terminalEffort: LandinemEffort | null = null;
 
@@ -188,13 +194,31 @@ async function syncCommands($: EngineInterface, socket: string): Promise<void> {
   if (res.ok) commandsSent = body;
 }
 
-/** Recoge del monitor los mensajes y los comandos `/` que la persona mandó desde la web. */
+/** Lo mismo que escribe Claude Code con Esc: con esa línea, la sesión deja de estar trabajando en Landinem. */
+const INTERRUPTED = "[Request interrupted by user]";
+const STOPPED_NOTE = "The user stopped the previous turn from Landinem, and any command it was running was stopped too. Do not resume it unless they ask.";
+
+/** Deja el turno parado como lo deja Esc: `$.turn.abort` no escribe nada y pasa a segundo plano el comando en marcha. */
+async function closeStopped($: EngineInterface, shells: string[]): Promise<void> {
+  await $.session.append({ message: { type: "system", name: "landinem.stopped", content: [{ type: "text", text: INTERRUPTED }] } });
+  await $.session.append({ message: { type: "user", content: [{ type: "text", text: STOPPED_NOTE }] } });
+  // Con el turno ya cerrado: dentro de él, Claude Code rechaza `TaskStop`.
+  await $.clock.sleep(STOP_CLOSE_MS);
+  for (const id of shells) await $.tool.call({ tool: "TaskStop", task_id: id });
+}
+
+/** Recoge del monitor los mensajes, los comandos `/` y el parar que la persona mandó desde la web. */
 async function takePending($: EngineInterface): Promise<void> {
   const socket = (await read($, status))?.liveSocket;
   if (!socket) return;
   const res = await $.http.fetch("http://landinem/pending", { socketPath: socket });
   if (!res.ok) return;
-  const { command, messages } = JSON.parse(res.text) as { command?: { command?: unknown; args?: unknown } | null; messages?: unknown };
+  const { stop, command, messages } = JSON.parse(res.text) as { stop?: unknown; command?: { command?: unknown; args?: unknown } | null; messages?: unknown };
+  if (stop === true && turn) {
+    stopped = { turnId: turn.id, shells: [] };
+    // Si acaba justo antes, no hay nada que parar.
+    await $.turn.abort({ turnId: turn.id }).catch(() => (stopped = null));
+  }
   const id = await $.session.id();
   for (const m of Array.isArray(messages) ? (messages as Array<{ seq?: unknown; text?: unknown } | null>) : []) {
     if (typeof m?.text !== "string") continue;
@@ -218,6 +242,13 @@ async function configuredEffort($: EngineInterface, model: string): Promise<Land
   return effortOf(byModel?.[model]?.effortLevel) ?? effortOf(await $.settings.read({ key: "effortLevel" }));
 }
 
+async function readSchedules($: EngineInterface): Promise<void> {
+  schedulesRead = true;
+  const { result } = (await $.tool.call({ tool: "CronList" })) as { result?: { jobs: Array<{ nextFireAt?: number }> } };
+  const times = (result?.jobs ?? []).flatMap((job) => job.nextFireAt ?? []);
+  nextRunAt = times.length ? new Date(Math.min(...times)).toISOString() : null;
+}
+
 /** Cuenta al monitor con qué trabaja la sesión y recoge lo elegido en la web. */
 async function syncSettings($: EngineInterface, socket: string): Promise<void> {
   const model = await terminalModel($);
@@ -225,6 +256,7 @@ async function syncSettings($: EngineInterface, socket: string): Promise<void> {
   const now: LandinemOverride = { model: stillValid(chosen.model, model), effort: stillValid(chosen.effort, terminalEffort) };
   const usage = await $.session.usage();
   const week = usage.rateLimits.find((limit) => limit.kind === "seven_day");
+  if (!schedulesRead && !turn) await readSchedules($).catch(() => {});
   const configured = terminalEffort ? null : await configuredEffort($, model).catch(() => null);
   const res = await $.http.fetch("http://landinem/settings", {
     method: "POST",
@@ -237,6 +269,7 @@ async function syncSettings($: EngineInterface, socket: string): Promise<void> {
       contextPercent: usage.context.percent ?? null,
       weekPercent: week?.percentUsed ?? null,
       weekResetsAt: week?.resetsAt ?? null,
+      nextRunAt,
     }),
     socketPath: socket,
   });
@@ -461,12 +494,23 @@ export const register: Register = (on) => {
     return result;
   });
 
+  // Al parar el turno, Claude Code deja el comando en segundo plano: se apunta para cerrarlo.
+  on("tool.call", { tool: "Bash" }, async ($, e, next) => {
+    const done = await next(e);
+    const out = done.result as { backgroundTaskId?: string; backgroundedByTurnAbort?: boolean } | undefined;
+    if (stopped && !e.agentId && out?.backgroundedByTurnAbort && out.backgroundTaskId) stopped.shells.push(out.backgroundTaskId);
+    return done;
+  }).catch(($, e, next) => next(e));
+
   // Acabe como acabe (también interrumpido), la web deja de enseñar el turno en vivo.
   on("turn.complete", async ($, e, next) => {
     if (!e.agentId) {
       turn = undefined;
+      schedulesRead = false;
       const socket = (await read($, status))?.liveSocket;
       if (socket) sendLive($, socket, IDLE);
+      if (stopped?.turnId === e.turnId && e.isAborted) void closeStopped($, stopped.shells).catch((error) => $.ui.log(`Landinem: ${String(error)}`));
+      stopped = null;
     }
     return next(e);
   }).catch(($, e, next) => next(e));

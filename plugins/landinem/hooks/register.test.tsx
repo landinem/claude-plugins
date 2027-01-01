@@ -390,10 +390,25 @@ test("cuenta el modelo, el esfuerzo y el contexto; hasta el primer turno, el esf
   on("settings.read", () => ({ value: { effortLevel: "low", modelSettings: { "claude-opus-5-6": { effortLevel: "xhigh" } } } }) as never);
   const t = await liveSession($, on, []);
   await t.clock.advance(3_000);
-  expect(t.told).toEqual([{ claudeSessionId: SESSION, model: "claude-opus-5-6", effort: null, configuredEffort: "xhigh", contextPercent: 41, weekPercent: null, weekResetsAt: null }]);
+  expect(t.told).toEqual([{ claudeSessionId: SESSION, model: "claude-opus-5-6", effort: null, configuredEffort: "xhigh", contextPercent: 41, weekPercent: null, weekResetsAt: null, nextRunAt: null }]);
   await step($, "t1", "high");
   await t.clock.advance(3_000);
   expect(t.told.at(-1)).toMatchObject({ model: "claude-opus-5-6", effort: "high", configuredEffort: null });
+});
+
+test("cuenta la próxima tarea programada y la vuelve a mirar al acabar cada turno", async ($, on) => {
+  let jobs = [{ nextFireAt: Date.parse("2027-01-01T05:41:00Z") }, { nextFireAt: Date.parse("2027-01-01T04:17:00Z") }];
+  let reads = 0;
+  on("tool.call", { tool: "CronList" }, () => (reads++, { result: { jobs } }) as never);
+  const t = await liveSession($, on, []);
+  await t.clock.advance(6_000);
+  expect(t.told.at(-1)).toMatchObject({ nextRunAt: "2027-01-01T04:17:00.000Z" });
+  expect(reads).toBe(1);
+  jobs = [];
+  await step($, "t1");
+  await $.turn.complete({ turnId: "t1", answer: "" } as never);
+  await t.clock.advance(3_000);
+  expect(t.told.at(-1)).toMatchObject({ nextRunAt: null });
 });
 
 test("lo elegido en la web va en las peticiones del turno principal, sin comandos ni tocar a los subagentes", async ($, on) => {
@@ -475,4 +490,52 @@ test("un mensaje de la web entra como un turno de la persona; el que Claude Code
     { text: "parado", origin: { kind: "plugin", name: "landinem", asUser: true } },
   ]);
   expect(t.sent).toContainEqual({ claudeSessionId: SESSION, seq: 8 });
+});
+
+test("parar desde la web corta el turno, deja la marca de Esc y cierra solo el comando que corría", async ($, on) => {
+  let waiting: unknown = { stop: false, command: null, messages: [] };
+  const rows: Array<{ type: string; text: string }> = [];
+  const aborted: string[] = [];
+  const closed: unknown[] = [];
+  on("turn.abort", (_, a) => {
+    aborted.push(a.turnId);
+    return { value: undefined } as never;
+  });
+  on("session.append", (_, a, next) => {
+    rows.push({ type: a.message.type, text: String(a.message.content[0]?.text) });
+    return next(a);
+  });
+  on("tool.call", { tool: "TaskStop" }, (_, c) => {
+    closed.push((c as { task_id?: string }).task_id);
+    return { result: { message: "", task_id: "b1", task_type: "local_bash" } } as never;
+  });
+  on("tool.call", { tool: "Bash" }, (_, c) => ({ result: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: (c as { command: string }).command, backgroundedByTurnAbort: (c as { command: string }).command === "b1" } }) as never);
+  const t = await liveSession($, on, [], undefined, undefined, () => waiting);
+  const ask = async () => {
+    waiting = { stop: true, command: null, messages: [] };
+    await t.clock.advance(250);
+    waiting = { stop: false, command: null, messages: [] };
+  };
+  // Sin turno no hay nada que parar.
+  await ask();
+  expect(aborted).toEqual([]);
+
+  await $.turn.start({ turnId: "t1", text: "hola" } as never);
+  await ask();
+  expect(aborted).toEqual(["t1"]);
+  await $.tool.call({ tool: "Bash", command: "b1" } as never);
+  await $.tool.call({ tool: "Bash", command: "lanzado-a-proposito" } as never);
+  await $.turn.complete({ turnId: "t1", answer: "", durationMs: 1, isAborted: true, reason: "aborted" } as never);
+  await t.clock.advance(200);
+  expect(rows).toEqual([
+    { type: "system", text: "[Request interrupted by user]" },
+    { type: "user", text: expect.stringContaining("stopped the previous turn from Landinem") },
+  ]);
+  expect(closed).toEqual(["b1"]);
+
+  // Un Esc en la terminal ya deja su marca.
+  await $.turn.start({ turnId: "t2", text: "otra" } as never);
+  await $.turn.complete({ turnId: "t2", answer: "", durationMs: 1, isAborted: true, reason: "aborted" } as never);
+  await t.clock.advance(200);
+  expect(rows).toHaveLength(2);
 });
