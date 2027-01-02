@@ -38,6 +38,17 @@
         ]
       }
     ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/landinem-companion.mjs\" hook permission-request",
+            "timeout": 3660
+          }
+        ]
+      }
+    ],
     "SessionEnd": [
       {
         "hooks": [
